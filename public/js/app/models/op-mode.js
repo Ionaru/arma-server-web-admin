@@ -1,4 +1,3 @@
-var $ = require('jquery');
 var Backbone = require('backbone');
 
 module.exports = Backbone.Model.extend({
@@ -28,7 +27,7 @@ module.exports = Backbone.Model.extend({
     },
 
     run: function (cb) {
-        $.ajax({
+        Backbone.ajax({
             url: '/api/op-mode/run',
             type: 'POST',
             success: function () {

@@ -1,4 +1,3 @@
-var $ = require('jquery');
 var Backbone = require('backbone');
 
 module.exports = Backbone.Model.extend({
@@ -42,7 +41,7 @@ module.exports = Backbone.Model.extend({
     },
     start: function (cb) {
         var self = this;
-        $.ajax({
+        Backbone.ajax({
             url: '/api/servers/' + self.get('id') + '/start',
             type: 'POST',
             success: function (resp) {
@@ -62,7 +61,7 @@ module.exports = Backbone.Model.extend({
 
     stop: function (cb) {
         var self = this;
-        $.ajax({
+        Backbone.ajax({
             url: '/api/servers/' + self.get('id') + '/stop',
             type: 'POST',
             success: function (resp) {
