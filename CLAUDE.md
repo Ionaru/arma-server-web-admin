@@ -17,7 +17,7 @@ The project is old and deliberately not modernised. Expect ES5-style `var` and p
 | Runtime | Node. Production runs Node 26. `engines` in `package.json` is `^20.19.0 || ^22.13.0 || >=24` (the eslint 10 and mocha 12 floor). CI runs Node 26 on GitHub Actions (`.github/workflows/ci.yml`). |
 | Package manager | pnpm 12 (needs Node >= 18), pinned by `packageManager` in `package.json`; see *Dependencies: pnpm* |
 | Server | Express 5, socket.io 4 |
-| Frontend | Backbone 1.6.1 + Marionette 4.1.3, Bootstrap 5.3.9 (JS from `bootstrap/dist/js/bootstrap.bundle.js`, Popper inlined), bootstrap-icons 1.13.2 webfont, jQuery 3, sweetalert2 11, Ladda 2 |
+| Frontend | Backbone 1.6.1 + Marionette 4.1.3, Bootstrap 5.3.9 (JS from `bootstrap/dist/js/bootstrap.bundle.js`, Popper inlined), bootstrap-icons 1.13.2 webfont, jQuery 4.1, sweetalert2 11, Ladda 2 |
 | Bundling | webpack 5 (development mode), compiled **in memory** by `webpack-dev-middleware` (`app.js`) |
 | Process launcher | the `arma-server` package (0.0.10) actually spawns the game |
 | Status polling | `gamedig` 5, every 5s per running server; a poll is skipped while the previous query for the same process is still in flight (a failing gamedig 5 query takes about 4 to 6 s for Arma 2/3, read from the gamedig source) |
@@ -176,10 +176,18 @@ closing the top one would drop `modal-open` and every focus trap while the other
 
 Bootstrap JS is only ever required as `bootstrap/dist/js/bootstrap.bundle`: a second request string
 (the `bootstrap` ES build) registers the document-level data API twice, and every dropdown, collapse
-and tab click would be handled twice. jQuery 3.8 never sets `window.jQuery` under CommonJS, so there
-are no jQuery plugins (`$.fn.modal`, `.tab()`) and Bootstrap's events are native DOM events
-(`el.addEventListener('hidden.bs.modal', ...)`). Use `data-bs-*` attributes in templates; `.active`
-goes on `a.nav-link` and `a.dropdown-item`, never on the `li`.
+and tab click would be handled twice. jQuery 4 never sets `window.jQuery` in the bundle (the `module`
+condition of its `exports` gives webpack's `require('jquery')` the ES module build, created with
+`noGlobal`), so there are no jQuery plugins (`$.fn.modal`, `.tab()`) and Bootstrap's events are
+native DOM events (`el.addEventListener('hidden.bs.modal', ...)`). Use `data-bs-*` attributes in
+templates; `.active` goes on `a.nav-link` and `a.dropdown-item`, never on the `li`.
+
+**Trap: jQuery 4 throws when it is required outside a browser** ("jQuery requires a window with a
+document"; jQuery 3 returned a factory instead). mocha loads some frontend modules directly
+(`test/public` requires `models/server.js`, `dialogs.js` and `views/discord-test.js`), and one throw
+at load aborts the whole run, so those modules must not require `jquery`, even indirectly. The models
+call `Backbone.ajax` rather than `$.ajax`: Backbone wraps its own `require('jquery')` in a
+`try`/`catch`, and in the bundle `Backbone.ajax` hands its arguments to `$.ajax`.
 
 The navbar re-renders on every route, so `navigation.js` disposes its Dropdown and Collapse instances
 first, but not a Collapse that is mid-transition (`collapsing`): Bootstrap's completion timer would
