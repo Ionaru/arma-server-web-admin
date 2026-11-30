@@ -276,11 +276,15 @@ happened in production: the dedicated server's log was gone and only a headless 
 Production also runs every server with the same `-profiles` folder and `-name`, on purpose (one
 shared difficulty profile), so the logs of different servers share that folder too.
 
-- **Headless clients start staggered** (`Server.headlessClientStartDelay`, 5 s after the server, then
-  `Server.headlessClientStartInterval`, 2 s apart). Pending starts are timers that
-  `stopHeadlessClients()` cancels when the server process closes, and `stop()` cancels before it
-  kills (the timer's instance check still passes while the process exits or hangs). Do not go back
-  to spawning them in the `start()` loop.
+- **Headless clients start once their server is online** (`waitUntilOnline`, the first status query
+  it answers), HC_n at n x `Server.headlessClientStartInterval` (2 s) after that.
+  `Server.headlessClientOnlineTimeout` (30 min) is the fallback for a server that never answers.
+  Servers sharing a profiles folder queue on `DataCache\cache_lock` at boot for up to 20 minutes, and
+  a headless client that starts earlier finishes loading first, gives up connecting after about 6
+  minutes and is never restarted. Pending starts are timers and the online wait is a listener:
+  `stopHeadlessClients()` cancels both when the server process closes, and `stop()` cancels before it
+  kills (the instance check still passes while the process exits or hangs). Do not go back to
+  spawning them in the `start()` loop or on a fixed delay.
 - **Auto-start servers start 10 s apart at boot** (`Manager.autoStartInterval`). `Manager.load()`
   calls `scheduleStart(k * interval)` instead of `start()`: servers sharing a profiles folder would
   otherwise name their `.rpt` in the same second, and Arma picks the name a variable 1 to 3 s after
@@ -289,7 +293,7 @@ shared difficulty profile), so the logs of different servers share that folder t
   with a falsy `auto_start`) cancel, so it never fires after someone has decided otherwise. Manual starts are not staggered.
 - **A headless client's options are captured when its start is scheduled** (`headlessClientOptions`),
   not when it spawns: `PUT /api/servers/:id` updates the running server, and a port, password or mod
-  change saved in the first seconds must not reach headless clients of the process already running.
+  change saved while the server is still loading must not reach headless clients of the process already running.
 - **Each headless client gets its own profiles folder.** `getHeadlessClientParameters(i)` strips any
   inherited `-profiles=` and adds `-profiles=<server profiles>\HC_<i>_<port>`, which also stops the
   shared `DataCache` lock wait. The port is in the name because servers can share one profiles

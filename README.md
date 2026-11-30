@@ -84,7 +84,7 @@ Arma names its `.rpt` log after the executable and its start time, to the second
 headless clients run the same executable, so two of them started in the same second in the same
 profile folder write the same log file, and one of the logs is lost. To keep them apart:
 
-- Headless clients start 5 seconds after their server, and 2 seconds apart from each other.
+- Headless clients start once their server answers its first status query (after 30 minutes at the latest), and 2 seconds apart from each other.
 - When the panel starts, servers with Auto Start are started 10 seconds apart, so servers that share
   a profile folder do not start in the same second. Starting, stopping or deleting such a server in
   the meantime, unticking its Auto Start, or an op mode run cancels its pending start.
