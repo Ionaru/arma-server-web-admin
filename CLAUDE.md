@@ -294,11 +294,10 @@ happened in production: the dedicated server's log was gone and only a headless 
   (always on Linux and wine). Relative `-profiles` paths resolve against `config.path`, as Arma
   resolves them from its install folder. On wine, drive paths such as `C:\Arma\P` are mapped through
   `~/.wine/dosdevices/<drive>:`, since the host's `path.resolve` would treat them as relative names.
-- **Mission and mod deletes resolve names only from the current listing,** like logs
-  (`Missions.prototype.delete`, `Mods.prototype.delete`): an unlisted name is a 404 and nothing is
-  joined into a path. A mod's listed name is its absolute path, removed as is. Uploaded mission names
-  are cut to their last path segment after `decodeURI`; a name that does not decode (`100%.pbo`) is
-  used as sent.
+- **Mission deletes resolve names only from the current listing,** like logs
+  (`Missions.prototype.delete`): an unlisted name is a 404 and nothing is joined into a path.
+  Uploaded mission names are cut to their last path segment after `decodeURI`; a name that does not
+  decode (`100%.pbo`) is used as sent. Mods cannot be deleted at all (see *Mods*).
 - **Profile folders only show `.rpt`, `.log`, `.mdmp` and `.bidmp`.** Operators keep config files
   (with passwords) in them, and the log view can download and delete. Do not widen the filter.
 - **Logs are addressed by `id`** (a hash of the path plus the name), never by bare name, because two
@@ -307,6 +306,24 @@ happened in production: the dedicated server's log was gone and only a headless 
 - The Source column's role comes from the `HC_<n>` folder, else the `-client` argument in the first
   10 lines of an `.rpt` (read up to 64 KB: `arma-server` puts `-client` after the whole `-mod=` list,
   which can run past 5 KB), else the `_HC_<n>.log` suffix of a Linux capture.
+
+## Mods
+
+`getMods` in `lib/mods.js` lists every `@` folder in `config.path` and in any `!` collection folder
+below it, recursively; a listed mod's name is its absolute path, which is what servers store and
+pass in `-mod=`.
+
+- **Links are followed.** Production has `!7R_Workshop` as an `mklink /D` symlink to Steam's
+  `Arma 3\!Workshop`, whose `@` entries are junctions into `steamapps\workshop\content\107410`. A `Dirent` does not
+  follow links (on Windows every reparse point, junctions included, reports `isSymbolicLink()` and not
+  `isDirectory()`), so an `@` or `!` link is `stat`ed and counts when its target is a folder. Broken
+  links are skipped. Names are built through the link, never from the target's real path.
+- **Linked collections can loop.** A `!` folder whose real path is already on the chain from
+  `config.path` down to it is not entered, or a link back to a parent would recurse until the stack
+  overflows, and `updateMods()` runs synchronously at boot. Two links to the same folder elsewhere are
+  both listed.
+- **There is no mod delete** (route and method removed): a delete through a link would act on Steam's
+  launcher-managed folders.
 
 ## Op mode
 
@@ -504,5 +521,7 @@ Intentional local divergence in this fork:
 - Delete and Clone buttons are commented out in the templates (`734d3d1`, "Disable dangerous
   buttons"). They are commented rather than removed on purpose; leave them that way.
 - Custom difficulty is the default (`bd917e9`)
-- Mods in subfolders (`295fa29`)
+- Mods in subfolders (`295fa29`), and mods reached through links (see *Mods*)
+- Mods cannot be deleted from the panel: there is no `DELETE /api/mods/:mod` route. The mods page's
+  Delete button stays commented out like the others; uncommenting it gets a 404.
 - The panel uses the full screen width (`2d9b8fa`)

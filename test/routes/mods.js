@@ -8,7 +8,7 @@ var request = require('supertest');
 var Mods = require('../../lib/mods.js');
 var modsRoute = require('../../routes/mods.js');
 
-describe('routes/mods delete (B5-B6)', function () {
+describe('routes/mods', function () {
     var tmp;
     var armaDir;
     var mods;
@@ -18,10 +18,7 @@ describe('routes/mods delete (B5-B6)', function () {
         tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'mods-route-'));
         armaDir = path.join(tmp, 'x', 'arma');
         fs.mkdirSync(path.join(armaDir, '@foo', 'addons'), {recursive: true});
-        fs.writeFileSync(path.join(armaDir, '@foo', 'addons', 'x.pbo'), 'x');
         fs.mkdirSync(path.join(armaDir, '!col', '@bar'), {recursive: true});
-        fs.mkdirSync(path.join(armaDir, '@baz'));
-        fs.mkdirSync(path.join(tmp, 'outside'));
 
         mods = new Mods({path: armaDir});
         mods.updateMods();
@@ -35,74 +32,65 @@ describe('routes/mods delete (B5-B6)', function () {
         fs.rmSync(tmp, {recursive: true, force: true});
     });
 
-    function listed(suffix) {
-        var found = mods.mods.filter(function (mod) {
-            return mod.name === path.join(armaDir, suffix);
-        });
-        found.length.should.eql(1, 'listing: ' + JSON.stringify(mods.mods));
-        return found[0].name;
-    }
+    it('B9: DELETE of a listed mod path answers 404 and keeps the folder', function (done) {
+        var listed = path.join(armaDir, '@foo');
+        mods.mods.map(function (mod) {
+            return mod.name;
+        }).should.containEql(listed);
 
-    it('B5: DELETE of a listed mod by its listed path answers 204 and removes only that mod', function (done) {
         request(app)
-            .delete('/api/mods/' + encodeURIComponent(listed('@foo')))
+            .delete('/api/mods/' + encodeURIComponent(listed))
             .end(function (err, res) {
                 if (err) {
                     return done(err);
                 }
 
-                res.status.should.eql(204);
-                fs.existsSync(path.join(armaDir, '@foo')).should.eql(false);
-                fs.existsSync(path.join(armaDir, '@baz')).should.eql(true);
+                res.status.should.eql(404);
+                fs.existsSync(listed).should.eql(true);
                 fs.existsSync(path.join(armaDir, '!col', '@bar')).should.eql(true);
                 done();
             });
     });
 
-    it('B5: DELETE of a listed subfolder mod answers 204 and removes only that mod', function (done) {
+    it('B10: GET /api/mods answers 200 with the listing', function (done) {
         request(app)
-            .delete('/api/mods/' + encodeURIComponent(listed(path.join('!col', '@bar'))))
+            .get('/api/mods')
+            .end(function (err, res) {
+                if (err) {
+                    return done(err);
+                }
+
+                res.status.should.eql(200);
+                res.body.should.eql(JSON.parse(JSON.stringify(mods.mods)));
+                res.body.length.should.eql(2);
+                done();
+            });
+    });
+
+    it('B10: POST /api/mods/refresh answers 204 and re-lists', function (done) {
+        fs.mkdirSync(path.join(armaDir, '@late'));
+
+        request(app)
+            .post('/api/mods/refresh')
             .end(function (err, res) {
                 if (err) {
                     return done(err);
                 }
 
                 res.status.should.eql(204);
-                fs.existsSync(path.join(armaDir, '!col', '@bar')).should.eql(false);
-                fs.existsSync(path.join(armaDir, '@foo')).should.eql(true);
-                fs.existsSync(path.join(armaDir, '@baz')).should.eql(true);
-                done();
-            });
-    });
+                request(app)
+                    .get('/api/mods')
+                    .end(function (err2, res2) {
+                        if (err2) {
+                            return done(err2);
+                        }
 
-    it('B6: DELETE /..%2F..%2Foutside answers 404 and keeps the folder outside', function (done) {
-        request(app)
-            .delete('/api/mods/..%2F..%2Foutside')
-            .end(function (err, res) {
-                if (err) {
-                    return done(err);
-                }
-
-                res.status.should.eql(404);
-                res.body.should.eql({error: 'Mod not found'});
-                fs.existsSync(path.join(tmp, 'outside')).should.eql(true);
-                fs.existsSync(path.join(armaDir, '@foo')).should.eql(true);
-                done();
-            });
-    });
-
-    it('B6: DELETE of a relative, unlisted name (%40foo) answers 404 and keeps the mod', function (done) {
-        request(app)
-            .delete('/api/mods/%40foo')
-            .end(function (err, res) {
-                if (err) {
-                    return done(err);
-                }
-
-                res.status.should.eql(404);
-                res.body.should.eql({error: 'Mod not found'});
-                fs.existsSync(path.join(armaDir, '@foo')).should.eql(true);
-                done();
+                        res2.status.should.eql(200);
+                        res2.body.map(function (mod) {
+                            return mod.name;
+                        }).should.containEql(path.join(armaDir, '@late'));
+                        done();
+                    });
             });
     });
 });
