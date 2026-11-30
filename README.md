@@ -85,13 +85,19 @@ headless clients run the same executable, so two of them started in the same sec
 profile folder write the same log file, and one of the logs is lost. To keep them apart:
 
 - Headless clients start 5 seconds after their server, and 2 seconds apart from each other.
+- When the panel starts, servers with Auto Start are started 10 seconds apart, so servers that share
+  a profile folder do not start in the same second. Starting, stopping or deleting such a server in
+  the meantime, unticking its Auto Start, or an op mode run cancels its pending start.
 - When a server's parameters include `-profiles=<folder>`, each headless client is started with
-  `-profiles=<folder>\HC_<n>` instead, so its log, cache and profile files stay out of the server's
-  folder.
+  `-profiles=<folder>\HC_<n>_<port>` instead, so its log, cache and profile files stay out of the
+  server's folder. The server's port in the name keeps the headless clients of servers that share one
+  `-profiles` folder apart.
 - The Logs page lists each server's `-profiles` folder (`.rpt`, `.log`, `.mdmp` and `.bidmp` files
-  only) and its `HC_<n>` subfolders, plus the default log folder for servers without `-profiles`.
-  The most recently modified file is at the top. The Source column shows which server each file belongs to and whether it is the server's log or a
-  headless client's.
+  only) and its `HC_<n>_<port>` (and older `HC_<n>`) subfolders, plus the default log folder for servers without `-profiles`.
+  The most recently modified file is at the top. The Source column shows which server each file
+  belongs to and whether it is the server's log or a headless client's. Servers are told apart by
+  their port, from the headless client folder name or the command line at the top of the `.rpt`;
+  when the port does not tell, the column lists every server that uses the folder.
 - On Linux, each headless client's output is also saved in the logs folder as
   `arma3server_<time>_<server id>_HC_<n>.log`, next to the server's own
   `arma3server_<time>_<server id>.log`.

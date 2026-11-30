@@ -46,9 +46,10 @@ describe('Logs listing', function () {
     var root;
     var armaPath;
 
-    var fakeServer = function (title, parameters) {
+    var fakeServer = function (title, parameters, port) {
         return {
             title: title,
+            port: port,
             getParameters: function () {
                 return parameters;
             }
@@ -346,7 +347,7 @@ describe('Logs listing', function () {
                     return done(err);
                 }
 
-                names(files).should.eql(['a.log', 'b.txt']);
+                names(files).sort().should.eql(['a.log', 'b.txt']);
                 done();
             });
         });
@@ -721,6 +722,326 @@ describe('Logs listing', function () {
                 ids.slice().sort().should.eql(['a', 'b', 'c'].map(function (n) {
                     return idOf(path.join(root, 'p', n, 'same.rpt'));
                 }).sort());
+                done();
+            });
+        });
+    });
+
+    describe('attribution by port (S6 to S10)', function () {
+        var F;
+        var cmd = function (args) {
+            return '====\n== C:\\Arma\\arma3server_x64.exe\n== arma3server_x64.exe ' + args + '\n====\n';
+        };
+
+        var pair = function () {
+            return [
+                fakeServer('A', ['-profiles=' + F], 2302),
+                fakeServer('B', ['-profiles=' + F], 2332)
+            ];
+        };
+
+        var both = function (servers, name, expected, role, done) {
+            var instance = makeLogs(servers);
+            instance.logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                var file = byName(files, name);
+                file.servers.should.eql(expected);
+                if (role !== undefined) {
+                    (file.role === role).should.be.true('role was ' + file.role);
+                }
+                done();
+            });
+        };
+
+        var listed = function (servers, name, expected, done) {
+            makeLogs(servers).listLogFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                byName(files, name).servers.should.eql(expected);
+                done();
+            });
+        };
+
+        beforeEach(function () {
+            F = path.join(root, 'p', 'f');
+        });
+
+        it('S6: should list HC_0, HC_0_2302 and HC_3_2332 but not HC_x, HC_0_ or Users', function (done) {
+            write('p/f/HC_0/a.rpt');
+            write('p/f/HC_0_2302/b.rpt');
+            write('p/f/HC_3_2332/c.log');
+            write('p/f/HC_x/d.rpt');
+            write('p/f/HC_0_/e.rpt');
+            write('p/f/Users/f.rpt');
+            write('p/f/HC_0_2302/notes.txt');
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                names(files).sort().should.eql(['a.rpt', 'b.rpt', 'c.log']);
+                done();
+            });
+        });
+
+        it('S7: should give HC_0 as role for HC_0 and HC_0_2302 whatever the header says', function (done) {
+            write('p/f/HC_0/h.rpt', cmd('-port=2302'));
+            write('p/f/HC_0_2302/h2.rpt', cmd('-port=2332'));
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                byName(files, 'h.rpt').role.should.eql('HC_0');
+                byName(files, 'h2.rpt').role.should.eql('HC_0');
+                done();
+            });
+        });
+
+        it('S8a: should attribute a file in HC_0_2332 to B from logFiles()', function (done) {
+            write('p/f/HC_0_2332/x.rpt');
+            both(pair(), 'x.rpt', ['B'], 'HC_0', done);
+        });
+
+        it('S8a: should attribute a file in HC_0_2332 to B from listLogFiles()', function (done) {
+            write('p/f/HC_0_2332/x.rpt');
+            listed(pair(), 'x.rpt', ['B'], done);
+        });
+
+        it('S8a: the folder name decides even when the header names another port', function (done) {
+            write('p/f/HC_0_2332/x.rpt', cmd('-port=2302'));
+            both(pair(), 'x.rpt', ['B'], 'HC_0', done);
+        });
+
+        it('S8b: should attribute a file in a folder with an unknown port to all servers', function (done) {
+            write('p/f/HC_0_9999/x.rpt');
+            both(pair(), 'x.rpt', ['A', 'B'], 'HC_0', done);
+        });
+
+        it('S8c: should attribute a root rpt to the server whose -port= its header names', function (done) {
+            write('p/f/x.rpt', cmd('-port=2332 -name=7R'));
+            both(pair(), 'x.rpt', ['B'], 'server', done);
+        });
+
+        it('S8c: should not read headers in listLogFiles()', function (done) {
+            write('p/f/x.rpt', cmd('-port=2332 -name=7R'));
+            listed(pair(), 'x.rpt', ['A', 'B'], done);
+        });
+
+        it('S8d: should accept the quoted form "-port=2302"', function (done) {
+            write('p/f/x.rpt', cmd('"-port=2302" -name=7R'));
+            both(pair(), 'x.rpt', ['A'], undefined, done);
+        });
+
+        it('S8e: should use the last -port= of the header', function (done) {
+            write('p/f/x.rpt', cmd('-port=2302') + '== again -port=2332\n');
+            both(pair(), 'x.rpt', ['B'], undefined, done);
+        });
+
+        it('S8f: should ignore a -port= on line 11 or later', function (done) {
+            var lines = [];
+            for (var i = 0; i < 10; i++) {
+                lines.push('line ' + i);
+            }
+            lines.push('== -port=2332');
+            write('p/f/x.rpt', lines.join('\n') + '\n');
+            both(pair(), 'x.rpt', ['A', 'B'], undefined, done);
+        });
+
+        it('S8f: should still read -port= on line 10', function (done) {
+            var lines = [];
+            for (var i = 0; i < 9; i++) {
+                lines.push('line ' + i);
+            }
+            lines.push('== -port=2332');
+            write('p/f/x.rpt', lines.join('\n') + '\n');
+            both(pair(), 'x.rpt', ['B'], undefined, done);
+        });
+
+        it('S8g: should not take -netport=2332 as a port', function (done) {
+            write('p/f/x.rpt', cmd('-netport=2332'));
+            both(pair(), 'x.rpt', ['A', 'B'], undefined, done);
+        });
+
+        it('S8g: should not take -port=2332x as a port', function (done) {
+            write('p/f/x.rpt', cmd('-port=2332x'));
+            both(pair(), 'x.rpt', ['A', 'B'], undefined, done);
+        });
+
+        it('S8g: should accept -port= at the start of a line and at the end of a line', function (done) {
+            write('p/f/x.rpt', '-port=2332\n');
+            both(pair(), 'x.rpt', ['B'], undefined, done);
+        });
+
+        it('S8h: should attribute a legacy HC_0 folder by its header and keep role HC_0', function (done) {
+            write('p/f/HC_0/x.rpt', cmd('-connect=127.0.0.1 -client -port=2302'));
+            both(pair(), 'x.rpt', ['A'], 'HC_0', done);
+        });
+
+        it('S8i: should give log, mdmp and bidmp files all servers', function (done) {
+            write('p/f/x.log', cmd('-port=2332'));
+            write('p/f/x.mdmp', cmd('-port=2332'));
+            write('p/f/x.bidmp', cmd('-port=2332'));
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                files.length.should.eql(3);
+                files.forEach(function (file) {
+                    file.servers.should.eql(['A', 'B']);
+                });
+                done();
+            });
+        });
+
+        it('S8j: should give an empty rpt all servers and a null role', function (done) {
+            write('p/f/x.rpt', '');
+            both(pair(), 'x.rpt', ['A', 'B'], null, done);
+        });
+
+        it('S8j: should fall back to every server for an unreadable rpt', function (done) {
+            if (process.platform === 'win32' || (process.getuid && process.getuid() === 0)) {
+                return this.skip();
+            }
+
+            var file = path.join(F, 'x.rpt');
+            write('p/f/x.rpt', cmd('-port=2332'));
+            fs.chmodSync(file, 0o000);
+            var finish = function (err) {
+                fs.chmodSync(file, 0o644);
+                done(err);
+            };
+            both(pair(), 'x.rpt', ['A', 'B'], null, finish);
+        });
+
+        it('S8k: should give every server sharing the matched port, in entry order', function (done) {
+            var servers = [
+                fakeServer('A', ['-profiles=' + F], 2302),
+                fakeServer('B', ['-profiles=' + F], 2302),
+                fakeServer('C', ['-profiles=' + F], 2332)
+            ];
+            write('p/f/x.rpt', cmd('-port=2302'));
+            both(servers, 'x.rpt', ['A', 'B'], undefined, done);
+        });
+
+        it('S8l: should compare a string port numerically', function (done) {
+            var servers = [
+                fakeServer('A', ['-profiles=' + F], 2302),
+                fakeServer('B', ['-profiles=' + F], '2332')
+            ];
+            write('p/f/x.rpt', cmd('-port=2332'));
+            both(servers, 'x.rpt', ['B'], undefined, done);
+        });
+
+        it('S8l: should compare a string port to a folder name port', function (done) {
+            var servers = [
+                fakeServer('A', ['-profiles=' + F], 2302),
+                fakeServer('B', ['-profiles=' + F], '2332')
+            ];
+            write('p/f/HC_0_2332/x.rpt');
+            both(servers, 'x.rpt', ['B'], 'HC_0', done);
+        });
+
+        it('S8m: should give a single-server entry its server whatever port the file names', function (done) {
+            var servers = [fakeServer('A', ['-profiles=' + F], 2302)];
+            write('p/f/x.rpt', cmd('-port=2332'));
+            write('p/f/HC_0_9999/y.rpt');
+            makeLogs(servers).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                byName(files, 'x.rpt').servers.should.eql(['A']);
+                byName(files, 'y.rpt').servers.should.eql(['A']);
+                done();
+            });
+        });
+
+        it('S8: should give a server without a port no port match and fall back to all', function (done) {
+            var servers = [
+                fakeServer('A', ['-profiles=' + F]),
+                fakeServer('B', ['-profiles=' + F], 2332)
+            ];
+            write('p/f/x.rpt', cmd('-port=2302'));
+            both(servers, 'x.rpt', ['A', 'B'], undefined, done);
+        });
+
+        it('S8n: should leave the default folder entry with no servers and keep the capture role', function (done) {
+            write('arma/logs/arma3server_2026-11-21_19-30-15_HC_1.log');
+            write('arma/logs/arma3server_2026-11-21_19-30-15.rpt', cmd('-port=2332'));
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                byName(files, 'arma3server_2026-11-21_19-30-15_HC_1.log').role.should.eql('HC_1');
+                files.forEach(function (file) {
+                    file.servers.should.eql([]);
+                });
+                done();
+            });
+        });
+
+        it('S8: should give each file its own servers array', function (done) {
+            write('p/f/x.log');
+            write('p/f/y.log');
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                files[0].servers.push('Z');
+                files[1].servers.should.eql(['A', 'B']);
+                done();
+            });
+        });
+
+        it('S9: should keep role server and HC for root rpt headers', function (done) {
+            write('p/f/s.rpt', cmd('-port=2302'));
+            write('p/f/h.rpt', cmd('-connect=127.0.0.1 -client -port=2332'));
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                byName(files, 's.rpt').role.should.eql('server');
+                byName(files, 's.rpt').servers.should.eql(['A']);
+                byName(files, 'h.rpt').role.should.eql('HC');
+                byName(files, 'h.rpt').servers.should.eql(['B']);
+                done();
+            });
+        });
+
+        it('S10: should keep logDirectories() to path, kind and server titles', function () {
+            makeLogs(pair()).logDirectories().should.eql([
+                {path: F, kind: 'profiles', servers: ['A', 'B']},
+                {path: path.join(armaPath, 'logs'), kind: 'default', servers: []}
+            ]);
+        });
+
+        it('S10: should keep exactly the existing keys on a file', function (done) {
+            write('p/f/x.rpt', cmd('-port=2332'));
+
+            makeLogs(pair()).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                Object.keys(files[0]).sort().should.eql(
+                    ['formattedSize', 'id', 'modified', 'name', 'path', 'role', 'servers', 'size']
+                );
                 done();
             });
         });

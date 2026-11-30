@@ -21,7 +21,15 @@ var fakeServer = function (id, running) {
         id: id,
         instance: running ? {pid: 1234} : null,
         stops: 0,
-        restarts: 0
+        restarts: 0,
+        cancels: 0,
+        pendingStart: false
+    };
+
+    // Records calls, and clears the pending marker like the real method.
+    server.cancelScheduledStart = function () {
+        server.cancels++;
+        server.pendingStart = false;
     };
 
     server.stop = function (cb) {
@@ -127,6 +135,102 @@ describe('OpMode', function () {
     });
 
     describe('run()', function () {
+        it('T9: should cancel scheduled starts of every other server, running or not, before stopping', function (done) {
+            var op = fakeServer('op', true);
+            var idle = fakeServer('idle', false);
+            var other = fakeServer('other', true);
+            var opMode = opModeWith([op, idle, other]);
+            var cancelsWhenStopped = null;
+            var idleStarts = 0;
+
+            idle.pendingStart = true;
+            idle.start = function () {
+                idleStarts++;
+            };
+
+            var originalStop = other.stop;
+            other.stop = function (cb) {
+                cancelsWhenStopped = {idle: idle.cancels, other: other.cancels};
+                originalStop(cb);
+            };
+
+            opMode.run(function (err) {
+                (err === undefined || err === null).should.be.true();
+                idle.cancels.should.eql(1);
+                idle.pendingStart.should.be.false();
+                idleStarts.should.eql(0);
+                idle.stops.should.eql(0);
+                other.cancels.should.eql(1);
+                other.stops.should.eql(1);
+                op.restarts.should.eql(1);
+                cancelsWhenStopped.should.eql({idle: 1, other: 1});
+                done();
+            });
+        });
+
+        it('T9: should cancel the op servers own pending start exactly once in a run that proceeds', function (done) {
+            var op = fakeServer('op', false);
+            var other = fakeServer('other', true);
+            var opMode = opModeWith([op, other]);
+            var opStarts = 0;
+
+            op.pendingStart = true;
+            op.start = function () {
+                opStarts++;
+            };
+
+            opMode.run(function (err) {
+                (err === undefined || err === null).should.be.true();
+                op.cancels.should.eql(1);
+                op.pendingStart.should.be.false();
+                opStarts.should.eql(0);
+                op.restarts.should.eql(1);
+                other.stops.should.eql(1);
+                done();
+            });
+        });
+
+        it('T9: should cancel the running op servers start once too', function (done) {
+            var op = fakeServer('op', true);
+            var other = fakeServer('other', true);
+            var opMode = opModeWith([op, other]);
+
+            opMode.run(function () {
+                op.cancels.should.eql(1);
+                op.restarts.should.eql(1);
+                done();
+            });
+        });
+
+        it('T9: a run that aborts because the op server is missing cancels nothing', function (done) {
+            var idle = fakeServer('idle', false);
+            var other = fakeServer('other', true);
+            var opMode = opModeWith([idle, other]);
+
+            idle.pendingStart = true;
+
+            opMode.run(function (err) {
+                err.should.be.an.Error();
+                idle.cancels.should.eql(0);
+                idle.pendingStart.should.be.true();
+                other.cancels.should.eql(0);
+                other.stops.should.eql(0);
+                done();
+            });
+        });
+
+        it('T9: a run refused because one is already in progress cancels nothing', function (done) {
+            var op = fakeServer('op', true);
+            var idle = fakeServer('idle', false);
+            var opMode = opModeWith([op, idle], {running: true});
+
+            opMode.run(function (err) {
+                err.should.be.an.Error();
+                idle.cancels.should.eql(0);
+                done();
+            });
+        });
+
         it('should stop other running servers and restart the op server', function (done) {
             var op = fakeServer('op', true);
             var other = fakeServer('other', true);

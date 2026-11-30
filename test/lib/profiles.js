@@ -75,4 +75,58 @@ describe('profiles', function () {
             });
         });
     });
+
+    describe('headlessClientFolder() (S1)', function () {
+        [
+            [0, 2302, 'HC_0_2302'],
+            [1, '2332', 'HC_1_2332'],
+            [12, 2402, 'HC_12_2402'],
+            [0, undefined, 'HC_0'],
+            [3, null, 'HC_3'],
+            [2, '', 'HC_2'],
+            [1, NaN, 'HC_1'],
+            [1, 'abc', 'HC_1'],
+            [1, 0, 'HC_1'],
+            [1, 2302.5, 'HC_1']
+        ].forEach(function (c) {
+            it('S1: should give ' + c[2] + ' for ' + JSON.stringify([c[0], c[1]]), function () {
+                profiles.headlessClientFolder(c[0], c[1]).should.eql(c[2]);
+            });
+        });
+    });
+
+    describe('parseHeadlessClientFolder() (S2)', function () {
+        [
+            ['HC_0', {index: 0, port: null}],
+            ['HC_3', {index: 3, port: null}],
+            ['HC_0_2302', {index: 0, port: 2302}],
+            ['HC_12_2332', {index: 12, port: 2332}]
+        ].forEach(function (c) {
+            it('S2: should parse ' + JSON.stringify(c[0]), function () {
+                profiles.parseHeadlessClientFolder(c[0]).should.eql(c[1]);
+            });
+        });
+
+        ['HC_', 'HC_x', 'hc_0', 'HC_0_', 'HC_0_abc', 'HC_0_2302_1', 'xHC_0', 'HC_0 ', 'Users', '', undefined].forEach(function (name) {
+            it('S2: should return null for ' + JSON.stringify(name), function () {
+                (profiles.parseHeadlessClientFolder(name) === null).should.be.true();
+            });
+        });
+
+        it('S2: should return numbers for index and port', function () {
+            var parsed = profiles.parseHeadlessClientFolder('HC_1_2332');
+            parsed.index.should.be.a.Number();
+            parsed.port.should.be.a.Number();
+        });
+    });
+
+    describe('headlessClientName() (S3, S4)', function () {
+        it('S3: should still give HC_<n>', function () {
+            profiles.headlessClientName(1).should.eql('HC_1');
+        });
+
+        it('S4: should no longer export HEADLESS_CLIENT_NAME', function () {
+            profiles.should.not.have.property('HEADLESS_CLIENT_NAME');
+        });
+    });
 });
