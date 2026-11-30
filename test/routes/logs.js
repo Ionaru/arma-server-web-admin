@@ -64,6 +64,31 @@ describe('routes/logs (B8)', function () {
             });
     });
 
+    it('B5: GET / should list newest first and give modified as a number of milliseconds', function (done) {
+        var older = new Date('2026-11-28T12:00:00.000Z');
+        var newer = new Date('2026-11-30T12:00:00.000Z');
+        var newerPath = path.join(root, 'arma', 'logs', 'z-newer.log');
+        fs.writeFileSync(newerPath, 'newer');
+        fs.utimesSync(filePath, older, older);
+        fs.utimesSync(newerPath, newer, newer);
+
+        request(app)
+            .get('/api/logs/')
+            .expect(200)
+            .end(function (err, res) {
+                if (err) {
+                    return done(err);
+                }
+
+                res.body.map(function (file) { return file.name; }).should.eql(['z-newer.log', path.basename(filePath)]);
+                res.body[0].modified.should.be.a.Number();
+                res.body[0].modified.should.eql(1796040000000);
+                res.body[1].modified.should.be.a.Number();
+                res.body[1].modified.should.eql(older.getTime());
+                done();
+            });
+    });
+
     it('B8: GET /<id>/view should return the content as text/plain', function (done) {
         request(app)
             .get('/api/logs/' + encodeURIComponent(id) + '/view')

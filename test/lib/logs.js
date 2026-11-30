@@ -616,11 +616,66 @@ describe('Logs listing', function () {
         });
     });
 
-    describe('order (B6)', function () {
-        it('B6: should sort by lowercased name', function (done) {
-            write('arma/logs/Banana.log');
-            write('arma/logs/apple.log');
-            write('arma/logs/Cherry.log');
+    describe('order and modified (B1 to B4)', function () {
+        var at = function (full, iso) {
+            var time = new Date(iso);
+            fs.utimesSync(full, time, time);
+        };
+
+        it('B1: should give every entry modified as the integer mtime in milliseconds', function (done) {
+            var full = write('arma/logs/a.log');
+            at(full, '2026-11-30T12:00:00.000Z');
+
+            makeLogs([]).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                files.length.should.eql(1);
+                files[0].modified.should.be.a.Number();
+                files[0].modified.should.eql(1796040000000);
+                files[0].modified.should.eql(fs.statSync(full).mtime.getTime());
+                files[0].name.should.eql('a.log');
+                files[0].size.should.eql(7);
+                done();
+            });
+        });
+
+        it('B2: should list the newest file first in one folder', function (done) {
+            at(write('arma/logs/a.log'), '2026-11-28T12:00:00.000Z');
+            at(write('arma/logs/b.log'), '2026-11-30T12:00:00.000Z');
+            at(write('arma/logs/c.log'), '2026-11-29T12:00:00.000Z');
+
+            makeLogs([]).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                names(files).should.eql(['b.log', 'c.log', 'a.log']);
+                done();
+            });
+        });
+
+        it('B2: should order files across the default, profiles and HC_<n> folders by modified', function (done) {
+            at(write('p/a/x.rpt'), '2026-11-28T12:00:00.000Z');
+            at(write('p/a/HC_0/h.rpt'), '2026-11-30T12:00:00.000Z');
+            at(write('arma/logs/z.log'), '2026-11-29T12:00:00.000Z');
+            var servers = [fakeServer('A', ['-profiles=' + path.join(root, 'p', 'a')])];
+
+            makeLogs(servers).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                names(files).should.eql(['h.rpt', 'z.log', 'x.rpt']);
+                done();
+            });
+        });
+
+        it('B3: should order files with equal modified by lowercased name', function (done) {
+            at(write('arma/logs/Banana.log'), '2026-11-30T12:00:00.000Z');
+            at(write('arma/logs/apple.log'), '2026-11-30T12:00:00.000Z');
+            at(write('arma/logs/Cherry.log'), '2026-11-30T12:00:00.000Z');
 
             makeLogs([]).logFiles(function (err, files) {
                 if (err) {
@@ -632,11 +687,25 @@ describe('Logs listing', function () {
             });
         });
 
-        it('B6: should order equal names by ascending id', function (done) {
-            write('p/a/same.rpt');
-            write('p/b/same.rpt');
-            write('p/c/same.rpt');
-            write('p/a/after.rpt');
+        it('B3: should let the time decide before the name', function (done) {
+            at(write('arma/logs/apple.log'), '2026-11-28T12:00:00.000Z');
+            at(write('arma/logs/Banana.log'), '2026-11-30T12:00:00.000Z');
+            at(write('arma/logs/Cherry.log'), '2026-11-30T12:00:00.000Z');
+
+            makeLogs([]).logFiles(function (err, files) {
+                if (err) {
+                    return done(err);
+                }
+
+                names(files).should.eql(['Banana.log', 'Cherry.log', 'apple.log']);
+                done();
+            });
+        });
+
+        it('B4: should order equal modified and equal names by ascending id', function (done) {
+            ['a', 'b', 'c'].forEach(function (n) {
+                at(write('p/' + n + '/same.rpt'), '2026-11-30T12:00:00.000Z');
+            });
             var servers = ['a', 'b', 'c'].map(function (n) {
                 return fakeServer(n, ['-profiles=' + path.join(root, 'p', n)]);
             });
@@ -646,9 +715,12 @@ describe('Logs listing', function () {
                     return done(err);
                 }
 
-                names(files).should.eql(['after.rpt', 'same.rpt', 'same.rpt', 'same.rpt']);
-                var ids = files.slice(1).map(function (f) { return f.id; });
+                names(files).should.eql(['same.rpt', 'same.rpt', 'same.rpt']);
+                var ids = files.map(function (f) { return f.id; });
                 ids.should.eql(ids.slice().sort());
+                ids.slice().sort().should.eql(['a', 'b', 'c'].map(function (n) {
+                    return idOf(path.join(root, 'p', n, 'same.rpt'));
+                }).sort());
                 done();
             });
         });

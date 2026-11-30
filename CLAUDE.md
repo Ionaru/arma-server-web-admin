@@ -306,6 +306,11 @@ happened in production: the dedicated server's log was gone and only a headless 
 - The Source column's role comes from the `HC_<n>` folder, else the `-client` argument in the first
   10 lines of an `.rpt` (read up to 64 KB: `arma-server` puts `-client` after the whole `-mod=` list,
   which can run past 5 KB), else the `_HC_<n>.log` suffix of a Linux capture.
+- **The list is newest first, by modification time.** `logFiles` sorts on `modified` (the file's
+  mtime in ms, from the `fs.stat` that `statFiles` already makes), then lowercased name, then id.
+  Names cannot give that order: `.rpt` names carry the exe and local time, Linux captures a UTC time,
+  and dumps sit beside both. The logs collection has no `comparator`, so the page keeps the server's
+  order; adding one back re-sorts it on the client.
 
 ## Mods
 
@@ -425,7 +430,7 @@ pnpm run smoke         # starts the real app and clicks through every page in he
 
 - First time only: `pnpm exec playwright install --only-shell chromium`.
 - `smoke/run.js` builds a throwaway environment under the OS temp dir (a fake Arma folder with one
-  mission, one mod and one log, `servers.json` with one server that has `auto_start: false`, and op
+  mission, one mod and two logs a day apart in mtime, `servers.json` with one server that has `auto_start: false`, and op
   mode disabled), starts `app.js` there on a free port, and visits the dashboard, every server tab,
   missions, mods, logs and op mode, plus the Add server and Settings modals and the op mode Run now
   confirm and the log delete confirm (cancelled, never confirmed). On missions it also uploads

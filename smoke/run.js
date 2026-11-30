@@ -111,6 +111,14 @@ var createEnvironment = async function () {
 
     fs.writeFileSync(path.join(arma, 'mpmissions', 'smoke.Altis.pbo'), 'smoke');
     fs.writeFileSync(path.join(arma, 'logs', 'arma3server_smoke.log'), 'smoke log\n');
+    fs.writeFileSync(path.join(arma, 'logs', 'arma3server_older.log'), 'older log\n');
+
+    // The Logs page lists the newest file first. Alphabetically the older log comes first, so the
+    // row order check in the logs check tells modification time from name order.
+    var smokeLogTime = new Date();
+    var olderLogTime = new Date(smokeLogTime.getTime() - 24 * 60 * 60 * 1000);
+    fs.utimesSync(path.join(arma, 'logs', 'arma3server_smoke.log'), smokeLogTime, smokeLogTime);
+    fs.utimesSync(path.join(arma, 'logs', 'arma3server_older.log'), olderLogTime, olderLogTime);
 
     var port = await findFreePort();
 
@@ -1052,6 +1060,18 @@ checks.push({name: 'mods', run: async function (page) {
 checks.push({name: 'logs', run: withModalCleanup(async function (page) {
     await clickNav(page, 'a#logs', '#logs');
     await rowWithText(page, 'arma3server_smoke.log').waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+    await rowWithText(page, 'arma3server_older.log').waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+
+    // The newest log is listed first: the smoke log is a day newer than the older one, which sorts
+    // first by name.
+    var logRows = page.locator('#content table tbody tr');
+    var firstRowText = await logRows.nth(0).textContent({timeout: WAIT_TIMEOUT});
+    var secondRowText = await logRows.nth(1).textContent({timeout: WAIT_TIMEOUT});
+
+    if (firstRowText.indexOf('arma3server_smoke.log') === -1 || secondRowText.indexOf('arma3server_older.log') === -1) {
+        throw new Error('the logs table is not newest first: the first row is "' + firstRowText.trim() + '" and the second row is "' + secondRowText.trim() + '", expected arma3server_smoke.log then arma3server_older.log');
+    }
+
     await assertNoDeadClasses(page, 'the Logs page');
     await screenshotBoth(page, 'logs');
 
