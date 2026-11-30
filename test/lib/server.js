@@ -471,9 +471,9 @@ describe('Server', function () {
 
         describe('getHeadlessClientParameters() (B6)', function () {
             var cases = [
-                [['-profiles=C:\\Arma\\P\\', '-name=7R'], 0, ['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_0']],
-                [['-profiles=C:\\Arma\\P\\', '-name=7R'], 1, ['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_1']],
-                [['-profiles="C:\\Arma\\P\\"'], 0, ['-noSound', '-profiles=C:\\Arma\\P\\HC_0']],
+                [['-profiles=C:\\Arma\\P\\', '-name=7R'], 0, ['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_0_2302']],
+                [['-profiles=C:\\Arma\\P\\', '-name=7R'], 1, ['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_1_2302']],
+                [['-profiles="C:\\Arma\\P\\"'], 0, ['-noSound', '-profiles=C:\\Arma\\P\\HC_0_2302']],
                 [['-name=7R'], 0, ['-noSound', '-name=7R']],
                 [undefined, 0, ['-noSound']]
             ];
@@ -488,13 +488,41 @@ describe('Server', function () {
             it('should use the server profiles over the global one on linux', function () {
                 moduleConfig.parameters = ['-profiles=/global'];
                 var server = makeServer({parameters: ['-profiles=/own']}, 'linux');
-                server.getHeadlessClientParameters(0).should.eql(['-profiles=/own/HC_0']);
+                server.getHeadlessClientParameters(0).should.eql(['-profiles=/own/HC_0_2302']);
             });
 
             it('should fall back to the global profiles on linux', function () {
                 moduleConfig.parameters = ['-profiles=/global'];
                 var server = makeServer({parameters: []}, 'linux');
-                server.getHeadlessClientParameters(2).should.eql(['-profiles=/global/HC_2']);
+                server.getHeadlessClientParameters(2).should.eql(['-profiles=/global/HC_2_2302']);
+            });
+
+            it('S5: should put the server port in the folder name', function () {
+                var server = makeServer({port: 2302, parameters: ['-profiles=C:\\Arma\\P\\', '-name=7R']}, 'windows');
+                server.getHeadlessClientParameters(0).should.eql(['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_0_2302']);
+                server.getHeadlessClientParameters(1).should.eql(['-noSound', '-name=7R', '-profiles=C:\\Arma\\P\\HC_1_2302']);
+            });
+
+            it('S5: should use the port of a server on another port, on linux', function () {
+                var server = makeServer({port: 2332, parameters: ['-profiles=/own']}, 'linux');
+                server.getHeadlessClientParameters(0).should.eql(['-noSound', '-profiles=/own/HC_0_2332']);
+            });
+
+            it('S5: should read the port when called, not when the server was created', function () {
+                var server = makeServer({port: 2302, parameters: ['-profiles=/own']}, 'linux');
+                server.update({title: 'test', port: 2402, parameters: ['-profiles=/own'], number_of_headless_clients: 0});
+                server.getHeadlessClientParameters(0).should.eql(['-noSound', '-profiles=/own/HC_0_2402']);
+            });
+
+            it('S5: should use the default port 2302 for a server created without a port', function () {
+                var server = makeServer({parameters: ['-profiles=/own']}, 'linux');
+                server.getHeadlessClientParameters(0).should.eql(['-noSound', '-profiles=/own/HC_0_2302']);
+            });
+
+            it('S5: should give two servers sharing profiles different HC folders', function () {
+                var a = makeServer({port: 2302, parameters: ['-profiles=/shared']}, 'linux');
+                var b = makeServer({port: 2332, parameters: ['-profiles=/shared']}, 'linux');
+                a.getHeadlessClientParameters(0).should.not.eql(b.getHeadlessClientParameters(0));
             });
 
             it('should return a copy when there is no profiles parameter', function () {
@@ -554,8 +582,8 @@ describe('Server', function () {
 
                 later(DELAY + INTERVAL + 40, function () {
                     hcOptions.length.should.eql(2);
-                    hcOptions[0].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_0');
-                    hcOptions[1].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_1');
+                    hcOptions[0].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_0_2302');
+                    hcOptions[1].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_1_2302');
                     hcOptions[0].parameters.should.not.containEql('-profiles=C:\\Arma\\P\\');
                     hcOptions[1].parameters.should.not.containEql('-profiles=C:\\Arma\\P\\');
                     done();
@@ -798,7 +826,7 @@ describe('Server', function () {
                     hcOptions[0].password.should.eql('a');
                     hcOptions[0].mods.should.eql(['@a']);
                     hcOptions[0].filePatching.should.eql(false);
-                    hcOptions[0].parameters.should.eql(['-profiles=C:\\P\\HC_0']);
+                    hcOptions[0].parameters.should.eql(['-profiles=C:\\P\\HC_0_2302']);
                     done();
                 });
             });
@@ -896,6 +924,336 @@ describe('Server', function () {
                         });
                     });
                 });
+            });
+        });
+    });
+
+    describe('scheduled start (unit 02)', function () {
+        var ArmaServer = require('arma-server');
+
+        var origServerStart;
+        var origWriteServerConfig;
+        var origConsoleError;
+        var origStopTimeout;
+        var spawns;
+        var children;
+        var servers;
+
+        var makeServer = function (title) {
+            var server = new Server({path: '/tmp/arma', type: 'windows'}, null, {
+                title: title || 'test',
+                number_of_headless_clients: 0
+            });
+            servers.push(server);
+            return server;
+        };
+
+        // Replaces start() on one instance with a recorder, so nothing spawns at all.
+        var recordStarts = function (server, calls) {
+            server.start = function () {
+                calls.push(server.id);
+                return server;
+            };
+        };
+
+        // Polls every 5 ms until predicate() is true, then calls back; fails after 2000 ms.
+        var waitFor = function (predicate, what, cb) {
+            var deadline = Date.now() + 2000;
+            var poll = function () {
+                if (predicate()) {
+                    return cb();
+                }
+                if (Date.now() > deadline) {
+                    return cb(new Error('Timed out waiting for ' + what));
+                }
+                setTimeout(poll, 5);
+            };
+            poll();
+        };
+
+        beforeEach(function () {
+            origServerStart = ArmaServer.Server.prototype.start;
+            origWriteServerConfig = ArmaServer.Server.prototype.writeServerConfig;
+            origConsoleError = console.error;
+            origStopTimeout = Server.stopTimeout;
+            spawns = 0;
+            children = [];
+            servers = [];
+
+            Server.stopTimeout = 10;
+            ArmaServer.Server.prototype.writeServerConfig = function () {};
+            ArmaServer.Server.prototype.start = function () {
+                spawns++;
+                var child = new events.EventEmitter();
+                child.stdout = new events.EventEmitter();
+                child.stderr = new events.EventEmitter();
+                child.pid = 4242;
+                child.kill = function () {
+                    child.emit('close', 0);
+                };
+                children.push(child);
+                return child;
+            };
+        });
+
+        afterEach(function () {
+            servers.forEach(function (server) {
+                server.cancelScheduledStart();
+                clearInterval(server.queryStatusInterval);
+                (server.headlessClientTimers || []).forEach(clearTimeout);
+            });
+            children.forEach(function (child) {
+                child.emit('close', 0);
+            });
+
+            ArmaServer.Server.prototype.start = origServerStart;
+            ArmaServer.Server.prototype.writeServerConfig = origWriteServerConfig;
+            console.error = origConsoleError;
+            Server.stopTimeout = origStopTimeout;
+        });
+
+        describe('scheduleStart() (T1)', function () {
+            it('T1: should call start() once after the delay and return the server', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(30).should.equal(server);
+                calls.length.should.eql(0);
+
+                setTimeout(function () {
+                    calls.length.should.eql(0);
+                }, 5);
+
+                setTimeout(function () {
+                    calls.length.should.eql(1);
+                    done();
+                }, 100);
+            });
+
+            it('T1: should start asynchronously even with delay 0', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(0);
+                calls.length.should.eql(0);
+
+                waitFor(function () { return calls.length > 0; }, 'the delay 0 start', function (err) {
+                    if (err) {
+                        return done(err);
+                    }
+                    calls.length.should.eql(1);
+                    done();
+                });
+            });
+
+            it('T1: should replace an earlier pending timer so only one start() results', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(20);
+                server.scheduleStart(40);
+
+                setTimeout(function () {
+                    calls.length.should.eql(1);
+                    done();
+                }, 150);
+            });
+
+            it('T1: should clear the pending marker when it fires, so a later schedule works', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(10);
+
+                waitFor(function () { return calls.length === 1; }, 'the first start', function (err) {
+                    if (err) {
+                        return done(err);
+                    }
+                    server.scheduleStart(10);
+
+                    waitFor(function () { return calls.length >= 2; }, 'the second start', function (err2) {
+                        if (err2) {
+                            return done(err2);
+                        }
+                        calls.length.should.eql(2);
+                        done();
+                    });
+                });
+            });
+        });
+
+        describe('cancelScheduledStart() (T2)', function () {
+            it('T2: should prevent a pending start from firing', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(20);
+                server.cancelScheduledStart();
+
+                setTimeout(function () {
+                    calls.length.should.eql(0);
+                    done();
+                }, 100);
+            });
+
+            it('T2: should not throw when nothing is pending', function () {
+                var server = makeServer();
+                (function () {
+                    server.cancelScheduledStart();
+                    server.cancelScheduledStart();
+                }).should.not.throw();
+            });
+
+            it('T2: should not throw after the timer already fired', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(5);
+
+                waitFor(function () { return calls.length > 0; }, 'the start to fire', function (err) {
+                    if (err) {
+                        return done(err);
+                    }
+                    (function () {
+                        server.cancelScheduledStart();
+                    }).should.not.throw();
+                    done();
+                });
+            });
+        });
+
+        describe('update() and a pending start (T10)', function () {
+            it('T10: auto_start false cancels a pending scheduled start', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(50);
+                server.update({title: 'x', auto_start: false});
+
+                setTimeout(function () {
+                    calls.length.should.eql(0);
+                    done();
+                }, 150);
+            });
+
+            it('T10: auto_start true keeps a pending scheduled start, exactly one start', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+
+                server.scheduleStart(50);
+                server.update({title: 'x', auto_start: true});
+
+                setTimeout(function () {
+                    calls.length.should.eql(1);
+                    done();
+                }, 150);
+            });
+        });
+
+        describe('start() cancels a pending start (T3)', function () {
+            it('T3: scheduleStart, start(), stop() before the delay spawns exactly once', function (done) {
+                var server = makeServer();
+
+                server.scheduleStart(60);
+                server.start();
+                spawns.should.eql(1);
+
+                server.stop(function () {
+                    setTimeout(function () {
+                        spawns.should.eql(1);
+                        done();
+                    }, 120);
+                });
+            });
+
+            it('T3: start() on an already running server still cancels the pending start', function (done) {
+                var server = makeServer();
+
+                server.start();
+                spawns.should.eql(1);
+
+                server.scheduleStart(30);
+                server.start();
+
+                // Stop through the instance so the pending start is not cancelled by stop().
+                server.instance.kill();
+
+                setTimeout(function () {
+                    spawns.should.eql(1);
+                    done();
+                }, 120);
+            });
+        });
+
+        describe('stop() cancels a pending start (T4)', function () {
+            it('T4: should cancel the pending start when the server is not running and still call back', function (done) {
+                var server = makeServer();
+                var calls = [];
+                recordStarts(server, calls);
+                var called = 0;
+
+                server.scheduleStart(30);
+                server.stop(function () {
+                    called++;
+                });
+
+                setTimeout(function () {
+                    called.should.eql(1);
+                    calls.length.should.eql(0);
+                    done();
+                }, 120);
+            });
+        });
+
+        describe('start() failing in the timer (T5)', function () {
+            it('T5: should log the error with the server id and not propagate it', function (done) {
+                var server = makeServer('Broken One');
+                var logged = [];
+
+                console.error = function () {
+                    logged.push(Array.prototype.slice.call(arguments).join(' '));
+                };
+                server.start = function () {
+                    throw new Error('spawn exploded');
+                };
+
+                server.scheduleStart(10);
+
+                setTimeout(function () {
+                    logged.length.should.be.above(0);
+                    logged.some(function (line) {
+                        return line.indexOf(server.id) !== -1;
+                    }).should.be.true();
+                    done();
+                }, 80);
+            });
+
+            it('T5: should still fire the other servers scheduled starts', function (done) {
+                var bad = makeServer('Bad');
+                var good = makeServer('Good');
+                var calls = [];
+
+                console.error = function () {};
+                bad.start = function () {
+                    throw new Error('spawn exploded');
+                };
+                recordStarts(good, calls);
+
+                bad.scheduleStart(10);
+                good.scheduleStart(30);
+
+                setTimeout(function () {
+                    calls.should.eql(['Good']);
+                    done();
+                }, 120);
             });
         });
     });

@@ -77,7 +77,7 @@ lock, resolve afresh and write one, so don't use npm for installs.
 ## Boot sequence
 
 `app.js` in order: origin check → basic auth → body parser → morgan → static files → `Manager.load()` (which
-auto-starts servers) → `Mods.updateMods()` → mount routers → socket.io connection handler →
+schedules the auto-start servers, 10 s apart) → `Mods.updateMods()` → mount routers → socket.io connection handler →
 `server.listen`, but only when `require.main === module` so tests can import the app.
 
 ## Persistence: there is no database
@@ -273,24 +273,36 @@ Arma names its `.rpt` `<exe>_<date>_<time to the second>.rpt` in the `-profiles`
 `%LOCALAPPDATA%\Arma 3`). A server and its headless clients run the same exe, so two of them started
 in the same second with the same profiles folder write the same file and one log is lost. That
 happened in production: the dedicated server's log was gone and only a headless client's survived.
+Production also runs every server with the same `-profiles` folder and `-name`, on purpose (one
+shared difficulty profile), so the logs of different servers share that folder too.
 
 - **Headless clients start staggered** (`Server.headlessClientStartDelay`, 5 s after the server, then
   `Server.headlessClientStartInterval`, 2 s apart). Pending starts are timers that
   `stopHeadlessClients()` cancels when the server process closes, and `stop()` cancels before it
   kills (the timer's instance check still passes while the process exits or hangs). Do not go back
   to spawning them in the `start()` loop.
+- **Auto-start servers start 10 s apart at boot** (`Manager.autoStartInterval`). `Manager.load()`
+  calls `scheduleStart(k * interval)` instead of `start()`: servers sharing a profiles folder would
+  otherwise name their `.rpt` in the same second, and Arma picks the name a variable 1 to 3 s after
+  the spawn, so a gap of a second or two is not enough. A pending scheduled start is a timer that
+  `start()`, `stop()`, `Manager.removeServer()`, an op mode run and unticking Auto Start (`update()`
+  with a falsy `auto_start`) cancel, so it never fires after someone has decided otherwise. Manual starts are not staggered.
 - **A headless client's options are captured when its start is scheduled** (`headlessClientOptions`),
   not when it spawns: `PUT /api/servers/:id` updates the running server, and a port, password or mod
   change saved in the first seconds must not reach headless clients of the process already running.
 - **Each headless client gets its own profiles folder.** `getHeadlessClientParameters(i)` strips any
-  inherited `-profiles=` and adds `-profiles=<server profiles>\HC_<i>`, which also stops the shared
-  `DataCache` lock wait. Without a server `-profiles` the parameters pass through and only the stagger
-  protects the log. `-name` is deliberately left alone (it is the in-game identity).
+  inherited `-profiles=` and adds `-profiles=<server profiles>\HC_<i>_<port>`, which also stops the
+  shared `DataCache` lock wait. The port is in the name because servers can share one profiles
+  folder, and HC 0 of two servers started together would otherwise write the same `.rpt` name (a
+  port that is not a positive integer gives plain `HC_<i>`). Folders from before the port was added
+  are plain `HC_<i>`; the log view still lists them. Without a server `-profiles` the parameters
+  pass through and only the stagger protects the log. `-name` is deliberately left alone (it is the in-game identity).
 - **`lib/profiles.js` is string-only on purpose.** It parses Windows paths on a Linux host (tests,
   wine), so it must not use `path`. The last `-profiles=` wins, names match case-insensitively, and
   quotes are stripped.
 - **The log view lists several folders** (`Logs.prototype.logDirectories`): each server's profiles
-  folder plus its `HC_<n>` subfolders, and the default folder when a server has no `-profiles`
+  folder plus its `HC_<n>_<port>` and older `HC_<n>` subfolders
+  (`profiles.parseHeadlessClientFolder`), and the default folder when a server has no `-profiles`
   (always on Linux and wine). Relative `-profiles` paths resolve against `config.path`, as Arma
   resolves them from its install folder. On wine, drive paths such as `C:\Arma\P` are mapped through
   `~/.wine/dosdevices/<drive>:`, since the host's `path.resolve` would treat them as relative names.
@@ -303,9 +315,17 @@ happened in production: the dedicated server's log was gone and only a headless 
 - **Logs are addressed by `id`** (a hash of the path plus the name), never by bare name, because two
   folders can hold the same name. `getLogFile` only resolves ids from the current listing, which is
   also what stops path traversal; keep every read, download and delete going through it.
-- The Source column's role comes from the `HC_<n>` folder, else the `-client` argument in the first
+- The Source column's role comes from the `HC_<n>` part of the folder name, else the `-client` argument in the first
   10 lines of an `.rpt` (read up to 64 KB: `arma-server` puts `-client` after the whole `-mod=` list,
   which can run past 5 KB), else the `_HC_<n>.log` suffix of a Linux capture.
+- **The Source column's servers come from the port**, not only the folder: a profiles folder shared
+  by several servers would otherwise list all of them on every file. The port is the one in an
+  `HC_<n>_<port>` folder name, else the last `-port=` in the `.rpt` header (the same first 10 lines;
+  server and headless client command lines both carry it). A file whose port is unknown or matches
+  no server of that folder keeps the folder's whole list, and so do `.log`, `.mdmp` and `.bidmp`
+  files. `listLogFiles()` (id lookups) reads no headers, so only `logFiles()` attributes root files.
+  Default-folder entries are not attributed. Ports ride along internally (`logEntries()`):
+  `logDirectories()` and the file objects sent to browsers keep their shape.
 - **The list is newest first, by modification time.** `logFiles` sorts on `modified` (the file's
   mtime in ms, from the `fs.stat` that `statFiles` already makes), then lowercased name, then id.
   Names cannot give that order: `.rpt` names carry the exe and local time, Linux captures a UTC time,
@@ -358,6 +378,11 @@ Rules to preserve if you touch it:
 4. **Writes are serialised** (`save()` queues behind an in-flight `writeNow()`). Two overlapping
    writes race on the shared `.tmp` path: one rename wins, the other fails ENOENT, and the operator
    sees a successful save reported as an error.
+5. **A run cancels every server's pending scheduled start** (`cancelScheduledStart()`, the boot
+   auto-start stagger), the op server's included, after the abort checks and before anything is
+   stopped. Otherwise a panel restarted just before an op would start other servers 10 to 40 s into
+   the operation, and the op server's timer could fire while the others stop, so `restart()` would
+   kill that fresh process at once.
 
 `opMode.load()` is called only under `require.main === module`, because the test suite requires
 `app.js` and a tick firing from a test run would stop every server on the box. Note that
@@ -367,7 +392,7 @@ Rules to preserve if you touch it:
 afterwards (`test/lib/op-mode.js` does this in `afterEach`).
 
 Note the related pre-existing hazard: `manager.load()` is **not** gated that way, so requiring
-`app.js` does auto-start servers with `auto_start` set. Be careful running the test suite on the
+`app.js` does schedule the start of servers with `auto_start` set. Be careful running the test suite on the
 production box.
 
 ### Discord notifications
