@@ -1,6 +1,7 @@
 var $ = require('jquery');
 var _ = require('underscore');
 var Marionette = require('marionette');
+var Ladda = require('ladda');
 var dialogs = require('app/dialogs');
 
 var tpl = require('tpl/op-mode.html');
@@ -104,17 +105,23 @@ module.exports = Marionette.View.extend({
         event.preventDefault();
 
         var self = this;
-        var $save = this.$('.save');
 
-        if ($save.prop('disabled')) {
+        // A flag rather than the button's disabled state: a socket push can re-render the view while
+        // the PUT is pending (the backend emits this save's own push before it answers), and the
+        // re-rendered button starts out enabled.
+        if (this.saving) {
             return;
         }
 
-        $save.prop('disabled', true);
+        this.saving = true;
+        this.showSaving();
 
         this.model.save(this.serialize(), {
             wait: true,
             success: function () {
+                self.saving = false;
+                self.savingButton.stop();
+
                 // The form now matches the server, so socket pushes are free to re-render again.
                 self.editing = false;
                 self.render();
@@ -122,13 +129,26 @@ module.exports = Marionette.View.extend({
                 dialogs.alert('success', 'Saved', 'The op mode schedule has been saved.');
             },
             error: function (model, response) {
+                self.saving = false;
+                self.savingButton.stop();
+
                 // Leave editing set: the operator's input was rejected, not accepted, so it must
                 // stay on screen for them to correct.
-                $save.prop('disabled', false);
-
                 dialogs.alert('error', 'Error', errorText(response));
             }
         });
+    },
+
+    // Puts the current Save button in Ladda's pending state.
+    showSaving: function () {
+        this.savingButton = Ladda.create(this.$('.save').get(0));
+        this.savingButton.start();
+    },
+
+    onRender: function () {
+        if (this.saving) {
+            this.showSaving();
+        }
     },
 
     run: function (event) {

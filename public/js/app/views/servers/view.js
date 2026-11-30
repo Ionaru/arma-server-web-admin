@@ -1,6 +1,7 @@
 var _ = require('underscore');
 var Backbone = require('backbone');
 var Marionette = require('marionette');
+var Ladda = require('ladda');
 var dialogs = require('app/dialogs');
 
 var FormView = require('app/views/servers/form');
@@ -70,24 +71,53 @@ module.exports = Marionette.View.extend({
 
     save: function (e) {
         e.preventDefault();
+
+        // The submit event also bubbles up from the Settings tab's own form, and nothing else
+        // stops a second PUT while one is in flight.
+        if (this.saving) {
+            return;
+        }
+
         var self = this;
         var oldId = this.model.get('id');
         var data = this.getChildView('settingsView').serialize();
         _.extend(data, this.getChildView('missionsView').serialize());
         _.extend(data, this.getChildView('modsView').serialize());
         _.extend(data, this.getChildView('parametersView').serialize());
-        this.model.save(data, {
+
+        var laddaBtn = Ladda.create(this.$el.children('form').children('button[type=submit]').get(0));
+        this.saving = true;
+        laddaBtn.start();
+
+        var finish = function () {
+            self.saving = false;
+            laddaBtn.stop();
+        };
+
+        var request = this.model.save(data, {
             success: function () {
-                var newId = self.model.get('id');
-                if (oldId !== newId) {
-                    Backbone.history.navigate('#servers/' + newId, true);
-                } else {
-                    self.serverUpdated();
+                finish();
+
+                // The operator may have left the page while the request was pending.
+                if (!self.isDestroyed()) {
+                    var newId = self.model.get('id');
+                    if (oldId !== newId) {
+                        Backbone.history.navigate('#servers/' + newId, true);
+                    } else {
+                        self.serverUpdated();
+                    }
                 }
+
+                dialogs.alert('success', 'Saved', 'The server settings have been saved.');
             },
             error: function (model, response) {
+                finish();
                 dialogs.alert('error', 'Error', 'An error occurred, please consult the logs');
             }
         });
+
+        if (request === false) {
+            finish();
+        }
     }
 });
