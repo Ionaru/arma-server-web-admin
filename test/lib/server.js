@@ -334,14 +334,15 @@ describe('Server', function () {
         var ArmaServer = require('arma-server');
         var moduleConfig = require('../../config.js');
 
-        var DELAY = 40;
         var INTERVAL = 80;
+        // Long by default, so only the fallback tests hit it.
+        var ONLINE_TIMEOUT = 10000;
 
         var origHeadlessStart;
         var origServerStart;
         var origWriteServerConfig;
         var origParameters;
-        var origDelay;
+        var origOnlineTimeout;
         var origInterval;
         var origStopTimeout;
         var origConsoleLog;
@@ -390,12 +391,18 @@ describe('Server', function () {
             setTimeout(fn, ms);
         };
 
+        // What a successful status poll does: state turns truthy and 'state' is emitted.
+        var goOnline = function (server) {
+            server.state = {name: 'x'};
+            server.emit('state');
+        };
+
         beforeEach(function () {
             origHeadlessStart = ArmaServer.Headless.prototype.start;
             origServerStart = ArmaServer.Server.prototype.start;
             origWriteServerConfig = ArmaServer.Server.prototype.writeServerConfig;
             origParameters = moduleConfig.parameters;
-            origDelay = Server.headlessClientStartDelay;
+            origOnlineTimeout = Server.headlessClientOnlineTimeout;
             origInterval = Server.headlessClientStartInterval;
             origStopTimeout = Server.stopTimeout;
             origConsoleLog = console.log;
@@ -410,7 +417,7 @@ describe('Server', function () {
             tmpDirs = [];
 
             moduleConfig.parameters = ['-noSound'];
-            Server.headlessClientStartDelay = DELAY;
+            Server.headlessClientOnlineTimeout = ONLINE_TIMEOUT;
             Server.headlessClientStartInterval = INTERVAL;
             Server.stopTimeout = 10;
 
@@ -463,7 +470,7 @@ describe('Server', function () {
             ArmaServer.Server.prototype.start = origServerStart;
             ArmaServer.Server.prototype.writeServerConfig = origWriteServerConfig;
             moduleConfig.parameters = origParameters;
-            Server.headlessClientStartDelay = origDelay;
+            Server.headlessClientOnlineTimeout = origOnlineTimeout;
             Server.headlessClientStartInterval = origInterval;
             Server.stopTimeout = origStopTimeout;
             console.log = origConsoleLog;
@@ -548,22 +555,26 @@ describe('Server', function () {
         });
 
         describe('start() staggering (B8)', function () {
-            it('should spawn nothing synchronously and then one HC per interval', function (done) {
+            it('should spawn nothing synchronously and then one HC per interval once online', function (done) {
                 var server = makeServer({number_of_headless_clients: 2});
 
                 server.start();
                 hcCalls.should.eql(0);
                 server.headlessClientInstances.should.eql([]);
 
-                later(DELAY / 2, function () {
-                    hcCalls.should.eql(0);
-                });
+                goOnline(server);
+                // Asynchronous: not inside the emit call.
+                hcCalls.should.eql(0);
 
-                later(DELAY + 20, function () {
+                later(30, function () {
                     hcCalls.should.eql(1);
                 });
 
-                later(DELAY + INTERVAL + 40, function () {
+                later(INTERVAL - 30, function () {
+                    hcCalls.should.eql(1);
+                });
+
+                later(INTERVAL + 40, function () {
                     hcCalls.should.eql(2);
                     hcOptions[0].parameters.should.eql(server.getHeadlessClientParameters(0));
                     hcOptions[1].parameters.should.eql(server.getHeadlessClientParameters(1));
@@ -579,8 +590,9 @@ describe('Server', function () {
                 });
 
                 server.start();
+                goOnline(server);
 
-                later(DELAY + INTERVAL + 40, function () {
+                later(INTERVAL + 40, function () {
                     hcOptions.length.should.eql(2);
                     hcOptions[0].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_0_2302');
                     hcOptions[1].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_1_2302');
@@ -595,7 +607,9 @@ describe('Server', function () {
 
                 server.startHeadlessClients();
 
-                later(DELAY + INTERVAL + 40, function () {
+                goOnline(server);
+
+                later(INTERVAL + 40, function () {
                     hcCalls.should.eql(0);
                     done();
                 });
@@ -606,8 +620,9 @@ describe('Server', function () {
 
                 server.start();
                 server.startHeadlessClients();
+                goOnline(server);
 
-                later(DELAY + INTERVAL + 60, function () {
+                later(INTERVAL + 60, function () {
                     hcCalls.should.eql(2);
                     done();
                 });
@@ -731,8 +746,9 @@ describe('Server', function () {
                 };
 
                 server.start();
+                goOnline(server);
 
-                later(DELAY + INTERVAL + 60, function () {
+                later(INTERVAL + 60, function () {
                     console.log = origConsoleLog;
                     hcCalls.should.eql(2);
                     hcChildren.length.should.eql(1);
@@ -755,8 +771,9 @@ describe('Server', function () {
 
                 server.start();
                 serverChildren[0].emit('close', 0);
+                goOnline(server);
 
-                later(DELAY + INTERVAL + 60, function () {
+                later(INTERVAL + 60, function () {
                     hcCalls.should.eql(0);
                     done();
                 });
@@ -766,14 +783,15 @@ describe('Server', function () {
                 var server = makeServer({number_of_headless_clients: 2});
 
                 server.start();
+                goOnline(server);
 
-                later(DELAY + 20, function () {
+                later(30, function () {
                     hcCalls.should.eql(1);
                     serverChildren[0].emit('close', 0);
                     hcChildren[0].killCount.should.eql(1);
                 });
 
-                later(DELAY + INTERVAL + 60, function () {
+                later(INTERVAL + 60, function () {
                     hcCalls.should.eql(1);
                     done();
                 });
@@ -786,8 +804,9 @@ describe('Server', function () {
                     var server = makeServer({number_of_headless_clients: count});
 
                     server.start();
+                    goOnline(server);
 
-                    later(DELAY + 40, function () {
+                    later(INTERVAL, function () {
                         hcCalls.should.eql(0);
                         (server.headlessClientTimers || []).length.should.eql(0);
                         done();
@@ -820,7 +839,9 @@ describe('Server', function () {
                     number_of_headless_clients: 1
                 });
 
-                later(DELAY + 40, function () {
+                goOnline(server);
+
+                later(40, function () {
                     hcCalls.should.eql(1);
                     hcOptions[0].port.should.eql(2302);
                     hcOptions[0].password.should.eql('a');
@@ -865,7 +886,11 @@ describe('Server', function () {
                     calls++;
                 });
 
-                later(DELAY + 2 * INTERVAL + 60, function () {
+                // The hung process is still the instance, so a state poll that reports it up must
+                // not start HCs for a server that was told to stop.
+                goOnline(server);
+
+                later(2 * INTERVAL + 60, function () {
                     hcCalls.should.eql(0);
                     calls.should.eql(1);
                     done();
@@ -880,11 +905,300 @@ describe('Server', function () {
 
                 server.start();
                 suffixes.should.eql(['test']);
+                goOnline(server);
 
-                later(DELAY + 40, function () {
+                later(40, function () {
                     suffixes.should.eql(['test', 'test_HC_0']);
                     // let the capture streams open before cleanup removes the directory
                     later(50, done);
+                });
+            });
+        });
+
+        describe('headless clients wait for the server (unit 01)', function () {
+            var captureLog = function () {
+                var logged = [];
+                console.log = function () {
+                    logged.push(Array.prototype.slice.call(arguments).join(' '));
+                };
+                return logged;
+            };
+
+            it('B1: should spawn no HC while the server is not online', function (done) {
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+                hcCalls.should.eql(0);
+
+                // A poll that still sees nothing is not "online".
+                server.state = null;
+                server.emit('state');
+
+                later(4 * INTERVAL, function () {
+                    hcCalls.should.eql(0);
+                    server.headlessClientInstances.length.should.eql(0);
+                    done();
+                });
+            });
+
+            it('B2: should spawn HC_0 asynchronously once online and HC_1 one interval later', function (done) {
+                var server = makeServer({
+                    parameters: ['-profiles=C:\\Arma\\P\\'],
+                    number_of_headless_clients: 2
+                });
+
+                server.start();
+                goOnline(server);
+                hcCalls.should.eql(0);
+
+                later(30, function () {
+                    hcCalls.should.eql(1);
+                });
+
+                later(INTERVAL - 30, function () {
+                    hcCalls.should.eql(1);
+                });
+
+                later(INTERVAL + 60, function () {
+                    hcCalls.should.eql(2);
+                    hcOptions[0].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_0_2302');
+                    hcOptions[1].parameters.should.containEql('-profiles=C:\\Arma\\P\\HC_1_2302');
+                });
+
+                later(2 * INTERVAL + 100, function () {
+                    hcCalls.should.eql(2);
+                    done();
+                });
+            });
+
+            it('B3: should start the HCs of an instance only once', function (done) {
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+                goOnline(server);
+
+                later(INTERVAL + 60, function () {
+                    hcCalls.should.eql(2);
+
+                    server.state = null;
+                    server.emit('state');
+                    goOnline(server);
+                    goOnline(server);
+                });
+
+                later(2 * INTERVAL + 100, function () {
+                    hcCalls.should.eql(2);
+                    done();
+                });
+            });
+
+            it('B4: should give the HCs the options and count from when start() ran', function (done) {
+                moduleConfig.parameters = [];
+                var server = makeServer({
+                    port: 2302,
+                    password: 'a',
+                    mods: ['@a'],
+                    parameters: ['-profiles=C:\\P'],
+                    number_of_headless_clients: 1
+                });
+
+                server.start();
+
+                server.update({
+                    title: 'test',
+                    port: 2402,
+                    password: 'b',
+                    mods: ['@b'],
+                    parameters: ['-profiles=C:\\Q'],
+                    number_of_headless_clients: 3
+                });
+
+                goOnline(server);
+
+                later(3 * INTERVAL, function () {
+                    hcCalls.should.eql(1);
+                    hcOptions[0].port.should.eql(2302);
+                    hcOptions[0].password.should.eql('a');
+                    hcOptions[0].mods.should.eql(['@a']);
+                    hcOptions[0].parameters.should.eql(['-profiles=C:\\P\\HC_0_2302']);
+                    done();
+                });
+            });
+
+            it('B5: should start the HCs anyway when the server never comes online', function (done) {
+                Server.headlessClientOnlineTimeout = 50;
+                var logged = captureLog();
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+
+                later(30, function () {
+                    hcCalls.should.eql(0);
+                });
+
+                later(90, function () {
+                    hcCalls.should.eql(1);
+                });
+
+                later(115, function () {
+                    hcCalls.should.eql(1);
+                });
+
+                later(200, function () {
+                    console.log = origConsoleLog;
+                    hcCalls.should.eql(2);
+                    logged.filter(function (line) {
+                        return line === 'test did not come online in time, starting headless clients anyway';
+                    }).length.should.eql(1);
+                    done();
+                });
+            });
+
+            it('B6: should spawn no HC when the process exits before it is online', function (done) {
+                Server.headlessClientOnlineTimeout = 50;
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+                serverChildren[0].emit('close', 0);
+
+                later(50 + 2 * INTERVAL, function () {
+                    hcCalls.should.eql(0);
+
+                    goOnline(server);
+                });
+
+                later(50 + 4 * INTERVAL, function () {
+                    hcCalls.should.eql(0);
+                    done();
+                });
+            });
+
+            it('B7: should spawn no HC after stop() of a hung process, online or timeout', function (done) {
+                Server.headlessClientOnlineTimeout = 50;
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+                // A hung process: kill() never leads to close.
+                serverChildren[0].kill = function () {
+                    serverChildren[0].killCount++;
+                };
+
+                server.stop();
+                (server.instance !== null).should.be.true();
+
+                goOnline(server);
+
+                later(50 + 2 * INTERVAL, function () {
+                    hcCalls.should.eql(0);
+                    done();
+                });
+            });
+
+            it('B8: should spawn the HCs of the second instance only after restart() before online', function (done) {
+                Server.headlessClientOnlineTimeout = 50;
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+
+                server.restart(function (err) {
+                    (err === undefined || err === null).should.be.true();
+                    serverChildren.length.should.eql(2);
+                    hcCalls.should.eql(0);
+                    goOnline(server);
+                });
+
+                later(50 + 3 * INTERVAL, function () {
+                    hcCalls.should.eql(2);
+                    done();
+                });
+            });
+
+            describe('B9: no state listener left behind', function () {
+                it('should drop the listener after going online', function (done) {
+                    var server = makeServer({number_of_headless_clients: 1});
+                    var before = server.listenerCount('state');
+
+                    server.start();
+                    server.listenerCount('state').should.eql(before + 1);
+
+                    goOnline(server);
+                    server.listenerCount('state').should.eql(before);
+
+                    later(INTERVAL, done);
+                });
+
+                it('should drop the listener after the fallback timeout', function (done) {
+                    Server.headlessClientOnlineTimeout = 30;
+                    var server = makeServer({number_of_headless_clients: 1});
+                    var before = server.listenerCount('state');
+
+                    server.start();
+                    server.listenerCount('state').should.eql(before + 1);
+
+                    later(80, function () {
+                        server.listenerCount('state').should.eql(before);
+                        done();
+                    });
+                });
+
+                it('should drop the listener when the process closes', function () {
+                    var server = makeServer({number_of_headless_clients: 1});
+                    var before = server.listenerCount('state');
+
+                    server.start();
+                    server.listenerCount('state').should.eql(before + 1);
+
+                    serverChildren[0].emit('close', 0);
+                    server.listenerCount('state').should.eql(before);
+                });
+
+                it('should drop the listener on stop(), even for a hung process', function () {
+                    var server = makeServer({number_of_headless_clients: 1});
+                    var before = server.listenerCount('state');
+
+                    server.start();
+                    serverChildren[0].kill = function () {
+                        serverChildren[0].killCount++;
+                    };
+                    server.listenerCount('state').should.eql(before + 1);
+
+                    server.stop();
+                    server.listenerCount('state').should.eql(before);
+                });
+            });
+
+            it('B10: should add no state listener and spawn nothing without HCs', function (done) {
+                var server = makeServer({number_of_headless_clients: 0});
+                var before = server.listenerCount('state');
+
+                server.start();
+                server.listenerCount('state').should.eql(before);
+
+                goOnline(server);
+
+                later(INTERVAL, function () {
+                    hcCalls.should.eql(0);
+                    done();
+                });
+            });
+
+            it('B11: should still start the next HC when the first one fails, after online', function (done) {
+                var logged = captureLog();
+                hcThrowOnFirst = true;
+                var server = makeServer({number_of_headless_clients: 2});
+
+                server.start();
+                hcCalls.should.eql(0);
+                goOnline(server);
+
+                later(INTERVAL + 60, function () {
+                    console.log = origConsoleLog;
+                    hcCalls.should.eql(2);
+                    hcChildren.length.should.eql(1);
+                    logged.filter(function (line) {
+                        return line.indexOf('test HC_0') !== -1 && line.indexOf('failed to start') !== -1;
+                    }).length.should.eql(1);
+                    done();
                 });
             });
         });
@@ -898,8 +1212,9 @@ describe('Server', function () {
                 server.restart(function (err) {
                     (err === undefined || err === null).should.be.true();
                     serverChildren.length.should.eql(2);
+                    goOnline(server);
 
-                    later(DELAY + INTERVAL + 60, function () {
+                    later(INTERVAL + 60, function () {
                         hcCalls.should.eql(1);
                         done();
                     });
@@ -910,15 +1225,17 @@ describe('Server', function () {
                 var server = makeServer({number_of_headless_clients: 1});
 
                 server.start();
+                goOnline(server);
 
-                later(DELAY + 20, function () {
+                later(30, function () {
                     hcCalls.should.eql(1);
 
                     server.restart(function (err) {
                         (err === undefined || err === null).should.be.true();
                         hcChildren[0].killCount.should.eql(1);
+                        goOnline(server);
 
-                        later(DELAY + INTERVAL + 60, function () {
+                        later(INTERVAL + 60, function () {
                             hcCalls.should.eql(2);
                             done();
                         });
