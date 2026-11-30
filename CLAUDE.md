@@ -174,6 +174,16 @@ the modal destroys itself and its content. Only one modal is open at a time: `op
 is open destroys the new modal and its content and shows nothing (a second modal would stack, and
 closing the top one would drop `modal-open` and every focus trap while the other stays open).
 
+**Save buttons show their state.** The server page's single Save (it saves the Settings, Mods,
+Missions and Parameters tabs) and op mode's Save use Ladda like the missions Upload button:
+`data-loading` and `disabled` while the PUT is pending, cleared on success and on error, then a
+`Saved` alert on success. Both `save` handlers return early while `this.saving` is set; the button's
+own `disabled` is not enough. Every `submit` inside the server page bubbles to its handler (the
+Settings tab's own form included), and a socket push can re-render op mode mid-save (the backend
+emits the save's own `op-mode` push before it answers the PUT), so op mode's `onRender` puts the new
+button back in the pending state. The server page checks `isDestroyed()` before touching child
+views, because the operator can leave the page before the PUT answers.
+
 Bootstrap JS is only ever required as `bootstrap/dist/js/bootstrap.bundle`: a second request string
 (the `bootstrap` ES build) registers the document-level data API twice, and every dropdown, collapse
 and tab click would be handled twice. jQuery 4 never sets `window.jQuery` in the bundle (the `module`
@@ -499,8 +509,19 @@ pnpm run smoke         # starts the real app and clicks through every page in he
   opens a second page whose socket it relays with `page.routeWebSocket` and injects `servers`
   frames into it (`42["servers",[...]]`, after the client's engine.io upgrade packet `5`). Nothing
   reaches the app or `servers.json`. The state-changing checks (add a rotation mission, save a
-  server, add a server through the modal, a pushed server, that push check, the empty server list)
-  run last.
+  server, the Save feedback checks, add a server through the modal, a pushed server, that push
+  check, the empty server list) run last.
+- The Save feedback checks hold the PUT of the server page's and op mode's Save with `page.route`:
+  the button carries `data-loading` while it is pending, a `submit` dispatched on the page's forms
+  sends no second PUT, the `Saved` alert follows, and a failed save (a 200 that is not JSON, since a
+  response >= 400 fails the run) restores the button. One check leaves the server page while the
+  PUT is pending and expects the `Saved` alert and no page error; another injects an `op-mode` push
+  while op mode's PUT is pending (through a relayed socket, as above) and expects the re-rendered
+  button to stay pending. A check wrapped in `withModalCleanup` that fails always reloads the page,
+  since a request it released may still open an alert. sweetalert2 leaves an inline
+  `padding-right: 0px` on `body` after an alert closes on a page that scrolls, which `assertModalGone`
+  would count as modal residue, so `add server through the modal` and `empty server list` start
+  from a reload (`reloadClean`).
 - The config cannot be swapped by changing the working directory: `app.js` and `lib/server.js`
   resolve `config.js` against the repo. `smoke/config-shim.js` (loaded with `node --require`)
   redirects both requires to the temp config, so a developer's real `config.js` is never read or

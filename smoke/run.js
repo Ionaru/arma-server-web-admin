@@ -623,10 +623,12 @@ var assertFilter = async function (page, label, inputSelector, rowsSelector) {
 };
 
 // A check that fails halfway can leave a modal (and its backdrop and scroll lock) behind, which would
-// make every later check time out. Whatever it was, the page is reloaded clean afterwards.
-var clearLeftoverModals = async function (page) {
+// make every later check time out. Whatever it was, the page is reloaded clean afterwards. A failed
+// check always reloads: it may have released a held request whose alert has not opened yet, so an
+// empty count proves nothing then.
+var clearLeftoverModals = async function (page, failed) {
     try {
-        if (await page.locator('.modal, .modal-backdrop, .swal2-container').count() === 0) {
+        if (!failed && await page.locator('.modal, .modal-backdrop, .swal2-container').count() === 0) {
             return;
         }
 
@@ -637,12 +639,24 @@ var clearLeftoverModals = async function (page) {
     }
 };
 
+// sweetalert2 leaves an inline body padding-right of 0px behind after an alert closes on a page that
+// scrolls, which assertModalGone would count as modal residue. Reload so a modal check starts clean.
+var reloadClean = async function (page) {
+    await page.reload({timeout: FIRST_LOAD_TIMEOUT});
+    await page.locator('#navigation .navbar').waitFor({state: 'visible', timeout: FIRST_LOAD_TIMEOUT});
+};
+
 var withModalCleanup = function (run) {
     return async function (page, state) {
+        var failed = true;
+
         try {
-            return await run(page, state);
+            var result = await run(page, state);
+
+            failed = false;
+            return result;
         } finally {
-            await clearLeftoverModals(page);
+            await clearLeftoverModals(page, failed);
         }
     };
 };
@@ -1988,6 +2002,53 @@ checks.push({name: 'save error alert over the modal', run: withModalCleanup(asyn
     }
 })});
 
+// Relays the websocket of a page that has not loaded the app yet to the real server untouched, and
+// keeps `socket.ws` so a frame can be injected towards the page. `upgraded` turns true when the page
+// has sent the engine.io upgrade packet '5' (after `2probe` / `3probe`), i.e. once the client has
+// switched to the websocket transport and treats frames on it as socket.io packets.
+var relaySocket = async function (page2) {
+    var socket = {ws: null, upgraded: false};
+
+    await page2.routeWebSocket(/\/socket\.io\//, function (ws) {
+        var server = ws.connectToServer();
+
+        socket.ws = ws;
+        socket.upgraded = false;
+
+        // A message handler turns off the automatic forwarding, so both directions are relayed here.
+        ws.onMessage(function (message) {
+            if (message === '5') {
+                socket.upgraded = true;
+            }
+
+            server.send(message);
+        });
+        server.onMessage(function (message) {
+            ws.send(message);
+        });
+        ws.onClose(function (code, reason) {
+            server.close({code: code, reason: reason});
+        });
+        server.onClose(function (code, reason) {
+            ws.close({code: code, reason: reason});
+        });
+    });
+
+    return socket;
+};
+
+var waitForUpgrade = async function (socket) {
+    var end = Date.now() + WAIT_TIMEOUT;
+
+    while (!socket.upgraded) {
+        if (Date.now() > end) {
+            throw new Error('the page did not send the engine.io upgrade packet "5" within ' + WAIT_TIMEOUT + ' ms, so no push can be injected');
+        }
+
+        await sleep(100);
+    }
+};
+
 // A status-only socket push (ping, players, pid) must not wipe unsaved edits on the server page:
 // the backend pushes the whole server list every few seconds while a server runs, and each push
 // used to re-render the Settings, Mods, Parameters and Missions tabs. The pushes are injected into
@@ -2005,49 +2066,11 @@ checks.push({name: 'status push keeps unsaved edits', run: async function (page,
     try {
         attachListeners(page2, state.origin);
 
-        // The page's websocket is relayed to the real server untouched; `socket.ws` is kept so a
-        // frame can be injected towards the page. `upgraded` turns true when the page has sent the
-        // engine.io upgrade packet '5' (after `2probe` / `3probe`), i.e. once the client has
-        // switched to the websocket transport and treats frames on it as socket.io packets.
-        var socket = {ws: null, upgraded: false};
-
-        await page2.routeWebSocket(/\/socket\.io\//, function (ws) {
-            var server = ws.connectToServer();
-
-            socket.ws = ws;
-            socket.upgraded = false;
-
-            // A message handler turns off the automatic forwarding, so both directions are relayed here.
-            ws.onMessage(function (message) {
-                if (message === '5') {
-                    socket.upgraded = true;
-                }
-
-                server.send(message);
-            });
-            server.onMessage(function (message) {
-                ws.send(message);
-            });
-            ws.onClose(function (code, reason) {
-                server.close({code: code, reason: reason});
-            });
-            server.onClose(function (code, reason) {
-                ws.close({code: code, reason: reason});
-            });
-        });
+        var socket = await relaySocket(page2);
 
         await page2.goto(state.origin + '/' + state.serverHref, {timeout: WAIT_TIMEOUT});
         await page2.locator('#content h2').filter({hasText: 'Smoke Server'}).waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
-
-        var end = Date.now() + WAIT_TIMEOUT;
-
-        while (!socket.upgraded) {
-            if (Date.now() > end) {
-                throw new Error('the page did not send the engine.io upgrade packet "5" within ' + WAIT_TIMEOUT + ' ms, so no push can be injected');
-            }
-
-            await sleep(100);
-        }
+        await waitForUpgrade(socket);
 
         var list = await page2.evaluate(async function () {
             return (await fetch('/api/servers')).json();
@@ -2242,8 +2265,197 @@ checks.push({name: 'add mission to rotation', run: async function (page, state) 
     }
 }});
 
+// Helpers for the Save feedback checks (server page and op mode).
+var SERVER_SAVE = '#content form > button[type=submit]';
+var OP_SAVE = '#content button.save';
+
+// Resolves with the Ladda state of a button: {found, loading, disabled}.
+var buttonState = function (page, selector) {
+    return page.evaluate(function (sel) {
+        var btn = document.querySelector(sel);
+
+        return {found: !!btn, loading: !!btn && btn.hasAttribute('data-loading'), disabled: !!btn && btn.disabled};
+    }, selector);
+};
+
+var assertButtonState = async function (page, selector, loading, disabled, label) {
+    var actual = await buttonState(page, selector);
+
+    if (!actual.found || actual.loading !== loading || actual.disabled !== disabled) {
+        throw new Error(label + ': button ' + selector + ' is ' + JSON.stringify(actual) + ', expected data-loading ' + loading + ' and disabled ' + disabled);
+    }
+};
+
+// Waits until a button has the given state (the state after a response arrives is asynchronous).
+var waitForButtonState = async function (page, selector, loading, disabled, label) {
+    try {
+        await page.waitForFunction(function (args) {
+            var btn = document.querySelector(args.sel);
+
+            return !!btn && btn.hasAttribute('data-loading') === args.loading && btn.disabled === args.disabled;
+        }, {sel: selector, loading: loading, disabled: disabled}, {timeout: WAIT_TIMEOUT});
+    } catch (err) {
+        throw new Error(label + ': button ' + selector + ' did not reach data-loading ' + loading + ' and disabled ' + disabled + ' (is ' + JSON.stringify(await buttonState(page, selector)) + ')', {cause: err});
+    }
+};
+
+// Clicks the button inside the page and reads its state in the same task, so the result proves the
+// state is set synchronously inside the click handler.
+var clickAndReadState = function (page, selector) {
+    return page.evaluate(function (sel) {
+        var btn = document.querySelector(sel);
+
+        btn.click();
+
+        return {loading: btn.hasAttribute('data-loading'), disabled: btn.disabled};
+    }, selector);
+};
+
+var isPut = function (request, pathRegex) {
+    return request.method === 'PUT' && pathRegex.test(request.url.replace(/\?.*$/, ''));
+};
+
+var putsTo = function (pathRegex) {
+    return requests.filter(function (request) { return isPut(request, pathRegex); }).length;
+};
+
+// Routes PUTs matching `pathRegex`. With mode 'hold' the first one is kept until `release()` passes
+// it on to the real app; with mode 'not-json' every one is answered 200 with a body that is not JSON.
+// `routed` resolves once a PUT has been caught.
+var routePut = async function (page, pathRegex, mode) {
+    var held = null;
+    var onRouted = null;
+    var routed = new Promise(function (resolve) { onRouted = resolve; });
+    var matcher = function (url) {
+        return pathRegex.test(url.pathname.replace(/\/$/, ''));
+    };
+    var handler = async function (route) {
+        if (route.request().method() !== 'PUT') {
+            await route.continue();
+            return;
+        }
+
+        if (mode === 'not-json') {
+            await route.fulfill({status: 200, contentType: 'application/json', body: 'not json'});
+            onRouted();
+            return;
+        }
+
+        held = route;
+        onRouted();
+    };
+
+    await page.route(matcher, handler);
+
+    return {
+        routed: routed,
+        release: async function () {
+            if (held) {
+                var route = held;
+
+                held = null;
+                await route.continue();
+            }
+        },
+        stop: async function () {
+            if (held) {
+                try {
+                    await held.continue();
+                } catch (e) {
+                    // The page may be gone already.
+                }
+
+                held = null;
+            }
+
+            await page.unroute(matcher, handler);
+        }
+    };
+};
+
+// Closes any alert a failed check left open so the checks after it start clean.
+var dismissAlerts = async function (page) {
+    try {
+        if (await page.locator('.swal2-container').count() > 0) {
+            await page.keyboard.press('Escape');
+            await page.locator('.swal2-container').waitFor({state: 'detached', timeout: 2000});
+        }
+    } catch (e) {
+        // The failure of the check itself is the one that matters.
+    }
+};
+
+var waitForAlertTitle = async function (page, title, label) {
+    try {
+        await page.locator('.swal2-popup').waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+        await page.waitForFunction(function (expected) {
+            var el = document.querySelector('.swal2-title');
+
+            return !!el && el.textContent === expected;
+        }, title, {timeout: WAIT_TIMEOUT});
+    } catch (err) {
+        var seen = await page.evaluate(function () {
+            var el = document.querySelector('.swal2-title');
+
+            return el ? el.textContent : 'no alert';
+        });
+
+        throw new Error(label + ': expected an alert titled "' + title + '", found "' + seen + '"', {cause: err});
+    }
+};
+
+var alertText = function (page) {
+    return page.locator('.swal2-html-container').first().textContent({timeout: WAIT_TIMEOUT});
+};
+
+// B4 / B11: the one-button success alert titled Saved with the given text.
+var assertSavedAlert = async function (page, text, label) {
+    await waitForAlertTitle(page, 'Saved', label);
+
+    var actualText = await alertText(page);
+
+    if (actualText !== text) {
+        throw new Error(label + ': the Saved alert text is "' + actualText + '", expected "' + text + '"');
+    }
+
+    if (!await page.locator('.swal2-icon.swal2-success').first().isVisible()) {
+        throw new Error(label + ': the Saved alert has no visible success icon');
+    }
+
+    var buttons = await page.evaluate(function () {
+        return Array.prototype.filter.call(document.querySelectorAll('.swal2-popup button'), function (btn) {
+            return getComputedStyle(btn).display !== 'none' && btn.offsetParent !== null;
+        }).map(function (btn) { return btn.className; });
+    });
+
+    if (buttons.length !== 1 || !/(^|\s)swal2-confirm(\s|$)/.test(buttons[0]) || !/(^|\s)btn(\s|$)/.test(buttons[0]) || !/(^|\s)btn-primary(\s|$)/.test(buttons[0])) {
+        throw new Error(label + ': the Saved alert has buttons ' + JSON.stringify(buttons) + ', expected one .swal2-confirm.btn.btn-primary');
+    }
+};
+
+var closeSavedAlert = async function (page, label) {
+    await page.locator('.swal2-confirm').click({timeout: WAIT_TIMEOUT});
+
+    try {
+        await page.locator('.swal2-container').waitFor({state: 'detached', timeout: WAIT_TIMEOUT});
+    } catch (err) {
+        throw new Error(label + ': a .swal2-container is left after clicking the alert button', {cause: err});
+    }
+};
+
+// B5 / B12: the Error alert with the given text, and no Saved alert.
+var assertErrorAlert = async function (page, text, label) {
+    await waitForAlertTitle(page, 'Error', label);
+
+    var actualText = await alertText(page);
+
+    if (actualText !== text) {
+        throw new Error(label + ': the Error alert text is "' + actualText + '", expected "' + text + '"');
+    }
+};
+
 // B7: Save sends the edited settings and the rotation, and the server page shows them again.
-checks.push({name: 'server save', run: async function (page, state) {
+checks.push({name: 'server save', run: withModalCleanup(async function (page, state) {
     var id = state.serverHref.replace(/^#servers\//, '');
 
     await openTab(page, 'settings');
@@ -2260,6 +2472,10 @@ checks.push({name: 'server save', run: async function (page, state) {
     if (response.status() !== 200) {
         throw new Error('PUT /api/servers/' + id + ' answered ' + response.status());
     }
+
+    // B4: the Saved alert now covers the page, so assert it and close it before going on.
+    await assertSavedAlert(page, 'The server settings have been saved.', 'server save');
+    await closeSavedAlert(page, 'server save');
 
     // The server itself, not the form: the API must hold the saved max players and the rotation.
     var savedJson = await page.evaluate(async function (serverId) {
@@ -2300,10 +2516,378 @@ checks.push({name: 'server save', run: async function (page, state) {
     if (name !== 'smoke.Altis') {
         throw new Error('the rotation row name is "' + name + '" after saving and reopening, expected "smoke.Altis"');
     }
-}});
+})});
+
+var SERVER_PUT_TEXT = 'The server settings have been saved.';
+
+// B1, B2, B3, B4: the server page Save button shows a pending state, ignores a second submit, and
+// confirms with a Saved alert.
+checks.push({name: 'server save feedback', run: withModalCleanup(async function (page, state) {
+    var id = state.serverHref.replace(/^#servers\//, '');
+    var pathRegex = new RegExp('/api/servers/' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+    var before = putsTo(pathRegex);
+    var sent = function () { return putsTo(pathRegex) - before; };
+    var hold = null;
+
+    await openServer(page, state);
+
+    try {
+        // B1: markup and idle state.
+        var markup = await page.evaluate(function (sel) {
+            var btn = document.querySelector(sel);
+
+            return btn ? {
+                text: btn.textContent.replace(/\s+/g, ' ').trim(),
+                icon: !!btn.querySelector('.bi-floppy-fill'),
+                ladda: btn.classList.contains('ladda-button'),
+                style: btn.getAttribute('data-style')
+            } : null;
+        }, SERVER_SAVE);
+
+        if (!markup || markup.text !== 'Save' || !markup.icon || !markup.ladda || markup.style !== 'expand-left') {
+            throw new Error('B1: the Save button is ' + JSON.stringify(markup) + ', expected text Save, a bi-floppy-fill icon, class ladda-button and data-style expand-left');
+        }
+
+        await assertButtonState(page, SERVER_SAVE, false, false, 'B1 before any click');
+
+        // B2: one PUT, and the pending state is set inside the click.
+        hold = await routePut(page, pathRegex, 'hold');
+        await page.evaluate(function () { window.__smokeSaveMarker = 'still-here'; });
+
+        var inClick = await clickAndReadState(page, SERVER_SAVE);
+
+        if (!inClick.loading || !inClick.disabled) {
+            throw new Error('B2: right after the click the Save button has data-loading ' + inClick.loading + ' and disabled ' + inClick.disabled + ', expected both true');
+        }
+
+        await hold.routed;
+
+        // B3: further submits while pending send nothing and do not navigate.
+        var dispatched = await page.evaluate(function () {
+            var forms = [document.querySelector('#content form'), document.querySelector('#tab-settings #settings form')];
+
+            return forms.map(function (form) {
+                if (!form) {
+                    return null;
+                }
+
+                var event = new Event('submit', {bubbles: true, cancelable: true});
+
+                form.dispatchEvent(event);
+
+                return event.defaultPrevented;
+            });
+        });
+
+        if (dispatched[0] === null || dispatched[1] === null) {
+            throw new Error('B3: ' + (dispatched[0] === null ? '#content form' : '#tab-settings #settings form') + ' was not found');
+        }
+
+        // A dispatched submit event never submits a form by itself, so only defaultPrevented shows
+        // whether the handler still calls preventDefault() while a save is pending.
+        if (dispatched[0] !== true || dispatched[1] !== true) {
+            throw new Error('B3: the submit events dispatched while pending have defaultPrevented ' + JSON.stringify(dispatched) + ', expected [true,true]');
+        }
+
+        await page.waitForTimeout(500);
+        await assertButtonState(page, SERVER_SAVE, true, true, 'B2 while the PUT is pending');
+
+        if (sent() !== 1) {
+            throw new Error('B2/B3: ' + sent() + ' PUT(s) to the server were sent while the first was pending, expected exactly 1 (submit events dispatched on forms: ' + JSON.stringify(dispatched) + ')');
+        }
+
+        var navigated = await page.evaluate(function (href) {
+            return window.__smokeSaveMarker !== 'still-here' || window.location.hash !== href;
+        }, state.serverHref);
+
+        // The real click above submits #content form natively unless the handler prevents it.
+        if (navigated) {
+            throw new Error('B2: the page navigated or reloaded after the Save click');
+        }
+
+        // B4: release, the Saved alert opens and the button is restored.
+        await hold.release();
+        await assertSavedAlert(page, SERVER_PUT_TEXT, 'B4');
+        await waitForButtonState(page, SERVER_SAVE, false, false, 'B4 after the response');
+        await closeSavedAlert(page, 'B4');
+
+        if (sent() !== 1) {
+            throw new Error('B4: ' + sent() + ' PUT(s) were sent in total, expected exactly 1');
+        }
+
+        var maxPlayers = await page.locator('#tab-settings #settings input.max-players').inputValue({timeout: WAIT_TIMEOUT});
+
+        if (maxPlayers !== '40') {
+            throw new Error('B4: max players is "' + maxPlayers + '" after the save, expected the saved 40 to stay on screen');
+        }
+    } finally {
+        if (hold) {
+            await hold.stop();
+        }
+
+        await dismissAlerts(page);
+    }
+})});
+
+// B5: a failed save shows the Error alert, restores the button, and Save can be pressed again.
+checks.push({name: 'server save error feedback', run: withModalCleanup(async function (page, state) {
+    var id = state.serverHref.replace(/^#servers\//, '');
+    var pathRegex = new RegExp('/api/servers/' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+    var before = putsTo(pathRegex);
+    var sent = function () { return putsTo(pathRegex) - before; };
+    var fake = null;
+
+    await openServer(page, state);
+
+    try {
+        fake = await routePut(page, pathRegex, 'not-json');
+        await page.locator(SERVER_SAVE).click({timeout: WAIT_TIMEOUT});
+        await assertErrorAlert(page, 'An error occurred, please consult the logs', 'B5');
+        await waitForButtonState(page, SERVER_SAVE, false, false, 'B5 after the failed save');
+
+        if (await page.locator('.swal2-container').count() !== 1) {
+            throw new Error('B5: expected exactly one alert after the failed save');
+        }
+
+        await closeSavedAlert(page, 'B5 first alert');
+
+        if (sent() !== 1) {
+            throw new Error('B5: ' + sent() + ' PUT(s) were sent for the first click, expected 1');
+        }
+
+        await page.locator(SERVER_SAVE).click({timeout: WAIT_TIMEOUT});
+        await assertErrorAlert(page, 'An error occurred, please consult the logs', 'B5 second save');
+        await closeSavedAlert(page, 'B5 second alert');
+
+        if (sent() !== 2) {
+            throw new Error('B5: ' + sent() + ' PUT(s) were sent after clicking Save twice, expected 2');
+        }
+    } finally {
+        if (fake) {
+            await fake.stop();
+        }
+
+        await dismissAlerts(page);
+    }
+})});
+
+// B6: leaving the server page while the save is pending raises no page error and still shows Saved.
+checks.push({name: 'server save while leaving the page', run: withModalCleanup(async function (page, state) {
+    var id = state.serverHref.replace(/^#servers\//, '');
+    var pathRegex = new RegExp('/api/servers/' + id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$');
+    var hold = null;
+
+    await openServer(page, state);
+
+    try {
+        hold = await routePut(page, pathRegex, 'hold');
+        await page.locator(SERVER_SAVE).click({timeout: WAIT_TIMEOUT});
+        await hold.routed;
+        await clickNav(page, 'a[href="#missions"]', '#missions');
+        await hold.release();
+        await assertSavedAlert(page, SERVER_PUT_TEXT, 'B6');
+
+        var hash = await page.evaluate(function () { return window.location.hash; });
+
+        if (hash !== '#missions') {
+            throw new Error('B6: the hash is "' + hash + '" after the late response, expected #missions');
+        }
+
+        await closeSavedAlert(page, 'B6');
+        // A page error from the late callback would be reported by the page listener.
+        await page.waitForTimeout(300);
+    } finally {
+        if (hold) {
+            await hold.stop();
+        }
+
+        await dismissAlerts(page);
+    }
+})});
+
+var OP_PUT = /\/api\/op-mode$/;
+
+var openOpMode = async function (page) {
+    await page.locator('#navigation a[href="#op-mode"]').click({timeout: WAIT_TIMEOUT});
+    await page.locator('#content h1').filter({hasText: 'Op Mode'}).waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+    await page.locator(OP_SAVE).waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+};
+
+// B9, B10, B11: the op mode Save button shows a pending state and confirms with a Saved alert.
+checks.push({name: 'op mode save feedback', run: withModalCleanup(async function (page) {
+    var before = putsTo(OP_PUT);
+    var sent = function () { return putsTo(OP_PUT) - before; };
+    var hold = null;
+
+    await openOpMode(page);
+
+    try {
+        // B9
+        var markup = await page.evaluate(function (sel) {
+            var btn = document.querySelector(sel);
+
+            return btn ? {
+                type: btn.getAttribute('type'),
+                ladda: btn.classList.contains('ladda-button'),
+                style: btn.getAttribute('data-style')
+            } : null;
+        }, OP_SAVE);
+
+        if (!markup || markup.type !== 'button' || !markup.ladda || markup.style !== 'expand-left') {
+            throw new Error('B9: the op mode Save button is ' + JSON.stringify(markup) + ', expected type button, class ladda-button and data-style expand-left');
+        }
+
+        await assertButtonState(page, OP_SAVE, false, false, 'B9 before any click');
+
+        // B10
+        hold = await routePut(page, OP_PUT, 'hold');
+
+        var inClick = await clickAndReadState(page, OP_SAVE);
+
+        if (!inClick.loading || !inClick.disabled) {
+            throw new Error('B10: right after the click the Save button has data-loading ' + inClick.loading + ' and disabled ' + inClick.disabled + ', expected both true');
+        }
+
+        await hold.routed;
+
+        // A second activation while pending sends nothing.
+        await page.evaluate(function (sel) {
+            document.querySelector(sel).click();
+        }, OP_SAVE);
+        await page.waitForTimeout(500);
+        await assertButtonState(page, OP_SAVE, true, true, 'B10 while the PUT is pending');
+
+        if (sent() !== 1) {
+            throw new Error('B10: ' + sent() + ' PUT(s) to /api/op-mode were sent, expected exactly 1');
+        }
+
+        // B11
+        await hold.release();
+        await assertSavedAlert(page, 'The op mode schedule has been saved.', 'B11');
+        await closeSavedAlert(page, 'B11');
+        await waitForButtonState(page, OP_SAVE, false, false, 'B11 after the response');
+
+        if (sent() !== 1) {
+            throw new Error('B11: ' + sent() + ' PUT(s) were sent in total, expected exactly 1');
+        }
+    } finally {
+        if (hold) {
+            await hold.stop();
+        }
+
+        await dismissAlerts(page);
+    }
+})});
+
+// B12: a failed op mode save shows the Error alert, restores the button and keeps the input.
+checks.push({name: 'op mode save error feedback', run: withModalCleanup(async function (page) {
+    var fake = null;
+
+    await openOpMode(page);
+
+    try {
+        fake = await routePut(page, OP_PUT, 'not-json');
+        await page.locator('#content input.time').fill('20:15', {timeout: WAIT_TIMEOUT});
+        await page.locator(OP_SAVE).click({timeout: WAIT_TIMEOUT});
+        await assertErrorAlert(page, 'not json', 'B12');
+        await waitForButtonState(page, OP_SAVE, false, false, 'B12 after the failed save');
+
+        var time = await page.locator('#content input.time').inputValue({timeout: WAIT_TIMEOUT});
+
+        if (time !== '20:15') {
+            throw new Error('B12: the time field holds "' + time + '" after the failed save, expected the entered 20:15 to stay');
+        }
+
+        await closeSavedAlert(page, 'B12');
+    } finally {
+        if (fake) {
+            await fake.stop();
+        }
+
+        await dismissAlerts(page);
+    }
+})});
+
+// An op-mode push re-renders the op mode page while its Save is pending (the backend emits the
+// save's own push before it answers the PUT). The new Save button must still be pending, and a click
+// on it must send no second PUT. The push is injected into a second page's socket, so the app never
+// sees it.
+checks.push({name: 'op mode save survives a re-render', run: withModalCleanup(async function (page, state) {
+    var before = putsTo(OP_PUT);
+    var sent = function () { return putsTo(OP_PUT) - before; };
+    var page2 = await page.context().newPage();
+    var hold = null;
+
+    try {
+        attachListeners(page2, state.origin);
+
+        var socket = await relaySocket(page2);
+
+        await page2.goto(state.origin + '/#op-mode', {timeout: WAIT_TIMEOUT});
+        await page2.locator('#content h1').filter({hasText: 'Op Mode'}).waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+        await page2.locator(OP_SAVE).waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
+        await waitForUpgrade(socket);
+
+        var current = await page2.evaluate(async function () {
+            return (await fetch('/api/op-mode')).json();
+        });
+
+        hold = await routePut(page2, OP_PUT, 'hold');
+        await page2.locator(OP_SAVE).click({timeout: WAIT_TIMEOUT});
+        await hold.routed;
+
+        // Mark the pending button, then push a state that differs only in lastError, which no form
+        // field holds, so the page re-renders and the mark disappears.
+        await page2.evaluate(function (sel) {
+            document.querySelector(sel).setAttribute('data-smoke-old', '');
+        }, OP_SAVE);
+
+        var pushed = Object.assign({}, current, {lastError: 'smoke push'});
+
+        socket.ws.send('42' + JSON.stringify(['op-mode', pushed]));
+
+        try {
+            await page2.waitForFunction(function (sel) {
+                var btn = document.querySelector(sel);
+
+                return !!btn && !btn.hasAttribute('data-smoke-old');
+            }, OP_SAVE, {timeout: WAIT_TIMEOUT});
+        } catch (err) {
+            throw new Error('the injected op-mode push did not re-render the op mode page', {cause: err});
+        }
+
+        await assertButtonState(page2, OP_SAVE, true, true, 'after a re-render while the PUT is pending');
+
+        await page2.evaluate(function (sel) {
+            document.querySelector(sel).click();
+        }, OP_SAVE);
+        await page2.waitForTimeout(500);
+
+        if (sent() !== 1) {
+            throw new Error(sent() + ' PUT(s) to /api/op-mode were sent after a re-render while the first was pending, expected exactly 1');
+        }
+
+        await hold.release();
+        await assertSavedAlert(page2, 'The op mode schedule has been saved.', 'after the re-render');
+        await closeSavedAlert(page2, 'after the re-render');
+        await waitForButtonState(page2, OP_SAVE, false, false, 'after the response');
+
+        if (sent() !== 1) {
+            throw new Error(sent() + ' PUT(s) to /api/op-mode were sent in total, expected exactly 1');
+        }
+    } finally {
+        if (hold) {
+            await hold.stop();
+        }
+
+        await page2.close();
+    }
+})});
 
 // B8: the Add server modal's OK button creates the server and opens its page.
 checks.push({name: 'add server through the modal', run: withModalCleanup(async function (page) {
+    await reloadClean(page);
+
     var before = serverPosts().length;
 
     await openAddServer(page);
@@ -2516,6 +3100,8 @@ checks.push({name: 'no-op push keeps list rows', run: async function (page) {
 
 // B10: with no servers left the list shows its empty view, and its button still opens the modal.
 checks.push({name: 'empty server list', run: withModalCleanup(async function (page) {
+    await reloadClean(page);
+
     await page.locator('#navigation a#dashboard').click({timeout: WAIT_TIMEOUT});
     await page.locator('#content table tbody tr').first().waitFor({state: 'visible', timeout: WAIT_TIMEOUT});
 
